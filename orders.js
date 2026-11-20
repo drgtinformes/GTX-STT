@@ -226,6 +226,46 @@
         return mejor;
     }
 
+    /**
+     * Completa el nombre que viene en el asunto (p. ej. "Juan Pérez", solo el primer apellido) con el que
+     * aparece en el texto del correo ("… del paciente JUAN PÉREZ SOTO, 34 años" → "Juan Pérez Soto").
+     * Busca en el cuerpo las secuencias de palabras con mayúscula que contienen TODAS las palabras del
+     * nombre del asunto y se queda con la más larga (máx. 6 palabras). Si no encuentra nada mejor, devuelve ''.
+     */
+    const _sinTilde = (w) => String(w || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
+    const NO_NOMBRE = new Set(('paciente pacientes pcte pac nombre nombres apellido apellidos sr sra srta srs señor señora don doña dr dra doctor doctora '
+        + 'hola estimado estimada estimados buenas buenos dias tardes noches saludos atte gracias adjunto adjunta adjuntos envio envia enviamos favor '
+        + 'rut run edad fecha nacimiento fn rx cbct tac cone beam radiografia radiografias panoramica panoramicas panorex bite wing bitewing periapical periapicales '
+        + 'tele telerradiografia teleradiografia lateral frontal craneo atm oclusal carpal set total estudio estudios examen examenes orden informe imagenes '
+        + 'radiologia dental ovalle centro clinica para por con que quien se le les el los las un una del al y e o u en es su sus mas años meses '
+        + 'lunes martes miercoles jueves viernes sabado domingo enero febrero marzo abril mayo junio julio agosto septiembre octubre noviembre diciembre').split(' '));
+    function completarNombre(base, texto) {
+        const bw = String(base || '').split(/\s+/).map(_sinTilde).filter(w => w && !/^(de|del|la|las|los|y)$/.test(w));
+        if (!bw.length) return '';
+        const toks = [...String(texto || '').matchAll(/\p{L}[\p{L}'´’-]*|\n|[^\p{L}\s]/gu)].map(m => m[0]);
+        const esNombre = (t) => /^\p{Lu}[\p{L}'´’-]*$/u.test(t) && t.length >= 2 && !NO_NOMBRE.has(_sinTilde(t));
+        const esConector = (t) => /^(de|del|la|las|los|y)$/i.test(t);
+        let mejor = null;
+        for (let i = 0; i < toks.length; i++) {
+            if (!esNombre(toks[i])) continue;
+            // secuencia máxima de palabras con mayúscula (con "de", "del", "la"… entre ellas)
+            let j = i;
+            while (j + 1 < toks.length && (esNombre(toks[j + 1]) || (esConector(toks[j + 1]) && j + 2 < toks.length && esNombre(toks[j + 2])))) j++;
+            const run = toks.slice(i, j + 1);
+            i = j;
+            const norm = run.map(_sinTilde);
+            const nNombres = run.filter(t => !esConector(t)).length;
+            if (nNombres <= bw.length || nNombres > 6) continue;
+            if (!bw.every(w => norm.includes(w))) continue;
+            if (!mejor || nNombres > mejor.n) mejor = { run, n: nNombres };
+        }
+        if (!mejor) return '';
+        // Si el asunto trae la tilde y el cuerpo no ("Pérez" / "PEREZ"), se conserva la tilde
+        const orig = new Map(String(base).split(/\s+/).filter(Boolean).map(w => [_sinTilde(w), w]));
+        const conTilde = (w) => /[áéíóúüñÁÉÍÓÚÜÑ]/.test(w || '');
+        return titleCase(mejor.run.map(t => { const o = orig.get(_sinTilde(t)); return o && conTilde(o) && !conTilde(t) ? o : t; }).join(' '));
+    }
+
     /** Asunto original de un correo reenviado ("Asunto: …" / "Subject: …" dentro del cuerpo). */
     function asuntosReenviados(texto) {
         const out = [];
@@ -278,7 +318,8 @@
     function datosDelCorreo(incoming, subject) {
         const conImg = incoming.find(mm => classifyAttachments([mm]).images.length) || incoming[0];
         const fechaEnvio = Number(conImg && conImg.internalDate) || 0;
-        let edad = '', fechaNac = '', paciente = '', estudio = '', pacienteAsunto = '', mencionaOvalle = false;
+        let edad = '', fechaNac = '', paciente = '', estudio = '', pacienteAsunto = '', mencionaOvalle = false, completo = '';
+        const pacSubj = guessPatient(subject);
         for (const mm of [...incoming].reverse()) {          // el más reciente manda (puede corregir al anterior)
             const cuerpo = textoMensaje(mm);
             const t = (subject || '') + '\n' + cuerpo;
@@ -286,10 +327,18 @@
             if (!fechaNac) fechaNac = extraerNacimiento(t, fechaEnvio);
             if (!paciente) paciente = extraerPaciente(cuerpo);
             if (!pacienteAsunto) pacienteAsunto = asuntosReenviados(cuerpo).map(guessPatient).find(Boolean) || '';
+            const c = completarNombre(pacSubj || pacienteAsunto || paciente, (subject || '') + '\n' + cuerpo);
+            if (c && (!completo || c.split(' ').length > completo.split(' ').length)) completo = c;
             if (!estudio) estudio = extraerEstudio((hdr(mm, 'Subject') || subject || '') + '\n' + sinFirma(cuerpo));
             if (/ovalle/i.test(cuerpo)) mencionaOvalle = true;
         }
-        return { edad, fechaNac: edad ? '' : fechaNac, fechaEnvio, paciente: paciente || pacienteAsunto, estudio, mencionaOvalle };
+        // Nombre: el del asunto completado con el cuerpo (2º apellido) > el escrito con etiqueta ("Paciente: …") > el del asunto reenviado
+        const base = pacSubj || pacienteAsunto;
+        const contiene = (largo, corto) => { const L = largo.split(' ').map(_sinTilde); return corto.split(' ').map(_sinTilde).every(w => L.includes(w)); };
+        let nombre = completo || paciente || pacienteAsunto;
+        if (completo && paciente && contiene(paciente, completo) && paciente.split(' ').length > completo.split(' ').length) nombre = paciente;
+        if (!completo && paciente && base && !contiene(paciente, base) && contiene(base, paciente)) nombre = base;   // la etiqueta trae menos que el asunto
+        return { edad, fechaNac: edad ? '' : fechaNac, fechaEnvio, paciente: nombre, estudio, mencionaOvalle };
     }
 
     /** ¿La orden es de Ovalle? (remitente/asunto, o la plantilla que se usó con ese remitente) */
