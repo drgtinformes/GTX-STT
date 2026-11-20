@@ -6,8 +6,9 @@
  *   activa (el botón Gmail responde directo a ESE hilo, sin buscar por nombre) y
  *   selecciona la plantilla que usaste la última vez con ese remitente.
  * - Al enviar, recuerda remitente → plantilla y saca la orden de pendientes.
- * - Ovalle: al abrir la orden escribe en el dictado la edad (si viene en el texto del correo)
- *   y, como fecha del informe, la fecha de envío del correo.
+ * - Ovalle: al abrir la orden escribe en el dictado los datos que vienen en el correo (asunto Y cuerpo):
+ *   nombre del paciente, edad (o fecha de nacimiento), tipo de estudio y, como fecha del informe,
+ *   la fecha de envío del correo.
  *
  * Depende de gmail-integration.js (authenticateGmail, loadGmailToken, gapi) y
  * de workstation.js (GTXWorkstation.openBoard).
@@ -188,6 +189,81 @@
         return `${String(d).padStart(2, '0')}/${String(mo).padStart(2, '0')}/${y}`;
     }
 
+    /** Corta el texto en la despedida / firma ("Saludos", "Atte.", "--") para no leer los servicios de la firma. */
+    function sinFirma(texto) {
+        const lineas = String(texto || '').split(/\r?\n/);
+        const i = lineas.findIndex(l => /^\s*(--\s*$|_{4,}|saludos\b|saludos\s+cordiales|atte\.?\b|atentamente\b|cordialmente\b|muchas\s+gracias\b|enviado\s+desde\b)/i.test(l));
+        return (i >= 0 ? lineas.slice(0, i) : lineas).join('\n');
+    }
+
+    /**
+     * Nombre del paciente escrito en el cuerpo del correo: "Paciente: Juan Pérez Soto", "Nombre: …",
+     * "Pcte. …", "Sr(a). …", "adjunto rx del paciente JUAN PÉREZ, 34 años". '' si no hay uno claro.
+     * Cada palabra del nombre debe ir con mayúscula (para no tomar frases del texto).
+     */
+    function extraerPaciente(texto) {
+        const t = String(texto || '').replace(/[ \t ]+/g, ' ');
+        const CORTE = /\s*(?:[,;:.()\[\]<>|\/\d]|\s[-–—]\s|\b(?:rut|run|edad|fecha|f\.?\s?n\.?|fn|nacid[oa]|naci[oó]|rx|cbct|tipo|ex[aá]men(?:es)?|estudios?|solicit\w*|dr|dra|doctora?|tratante|a[ñn]os?|meses|tel[eé]fono|fono|correo|email|para|por|con|que|quien|se|le|les|adjunt\w*|env[ií]\w*|informe|favor|gracias|saludos)\b)/i;
+        const CONECT = /^(de|del|la|las|los|y|e|van|von|da|dos|di)$/i;
+        const RE = /(?:^|[^\p{L}])(nombre\s+(?:del?\s+)?paciente|paciente|pcte\.?|pac\.|nombre|sr\(a\)\.?|sra\.|sr\.|srta\.|señor(?:a|\(a\))?)\s*[:=\-–]?\s*/giu;
+        const prioridad = (lbl) => /nombre|paciente|pcte|pac\./i.test(lbl) ? 2 : 1;
+        let mejor = '', mejorP = 0, m;
+        while ((m = RE.exec(t))) {
+            let resto = t.slice(m.index + m[0].length, m.index + m[0].length + 90).split(/\r?\n/)[0];
+            const c = resto.search(CORTE);
+            if (c >= 0) resto = resto.slice(0, c);
+            const w = resto.trim().split(/\s+/).filter(Boolean);
+            while (w.length && CONECT.test(w[w.length - 1])) w.pop();
+            const nombres = w.filter(x => !CONECT.test(x));
+            if (nombres.length < 2 || w.length > 7) continue;
+            if (!w.every(x => CONECT.test(x) || /^\p{Lu}[\p{L}'´’-]*$/u.test(x))) continue;
+            const nombre = titleCase(w.join(' '));
+            if (/diego|garc[ií]a[\s-]*tello|radiolog/i.test(nombre)) continue;
+            const pr = prioridad(m[1]);
+            if (pr > mejorP) { mejor = nombre; mejorP = pr; }
+            if (pr === 2) break;
+        }
+        return mejor;
+    }
+
+    /** Asunto original de un correo reenviado ("Asunto: …" / "Subject: …" dentro del cuerpo). */
+    function asuntosReenviados(texto) {
+        const out = [];
+        const re = /^\s*(?:asunto|subject)\s*:\s*(.+)$/gim;
+        let m;
+        while ((m = re.exec(String(texto || '')))) out.push(m[1].trim());
+        return out;
+    }
+
+    /**
+     * Tipo de estudio pedido en el correo (asunto + cuerpo sin firma). Devuelve p. ej.
+     * "Radiografía Panorámica y Radiografía Bite-Wing" o '' si no se menciona ninguno.
+     * Los números de diente se copian tal como vienen (no se cambia la nomenclatura).
+     */
+    function extraerEstudio(texto) {
+        const n = String(texto || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '')
+            // "se sugiere complementar con…" no es el estudio pedido
+            .replace(/\b(?:suger|sugier|recomend|recomiend|complement|aconsej)[a-z]*[^.;\n]{0,160}/g, ' ');
+        const out = [];
+        if (/cone[\s-]?beam|\bcbct\b|tomografia|\bscanner\b|\btac\b/.test(n)) out.push('Tomografía Computarizada Cone-Beam');
+        if (/panoramic|panorex|\bopg\b|ortopantomograf|\bpano\b/.test(n)) out.push('Radiografía Panorámica');
+        if (/bite[\s-]?wings?|bitewings?|baitwing|aleta\s+de\s+mordida|\bbtw\b/.test(n)) out.push('Radiografía Bite-Wing' + (/bilateral|\bbw\s*x?\s*2\b|bite[\s-]?wings?\s+(?:x\s*)?2\b/.test(n) ? ' Bilateral' : ''));
+        if (/set\s+(?:periapical\s+)?total|(?:periapicales?|retroalveolares?)\s+totale?s?|status\s+(?:radiografico|periapical)|full\s*mouth/.test(n)) out.push('Set Total');
+        else {
+            const m = /(?:periapical(?:es)?|retroalveolar(?:es)?)\s+(?:de\s+|del\s+)?(?:los\s+|las\s+|la\s+|el\s+)?(?:dientes?|piezas?|pzas?\.?|d\.)\s*((?:\d{1,2}(?:[.,]\d)?)(?:\s*(?:,|y|e|-|\/)\s*\d{1,2}(?:[.,]\d)?)*)/.exec(n);
+            if (m) {
+                const ds = m[1].split(/\s*(?:,|y|e|-|\/)\s*/).filter(Boolean).map(d => d.replace(',', '.'));
+                out.push(`Radiografía Periapical ${ds.length > 1 ? 'Dientes' : 'Diente'} ${ds.length > 1 ? ds.slice(0, -1).join(', ') + ' y ' + ds[ds.length - 1] : ds[0]}`);
+            } else if (/periapical|retroalveolar/.test(n)) out.push('Radiografía Periapical');
+        }
+        if (/tele\s*rr?adiografia|telerx|cefalometri|\btele\b/.test(n)) out.push('Telerradiografía' + (/frontal|postero\s*anterior|\bpa\b/.test(n) ? ' Frontal' : ' Lateral') + ' de Cráneo');
+        if (/\batm\b|articulaci(?:o|on)n?\s+temporo\s*-?\s*mandibular/.test(n)) out.push('Radiografía de ATM');
+        if (/\boclusal(?:es)?\b/.test(n)) out.push('Radiografía Oclusal');
+        if (/carpal|carpograma|edad\s+osea/.test(n)) out.push('Radiografía Carpal');
+        if (!out.length) return '';
+        return out.length === 1 ? out[0] : out.slice(0, -1).join(', ') + ' y ' + out[out.length - 1];
+    }
+
     /** "9 de noviembre del 2026" (hora local) */
     function fechaLarga(ms) {
         const d = new Date(Number(ms));
@@ -195,24 +271,31 @@
         return `${d.getDate()} de ${MESES_ES[d.getMonth()]} del ${d.getFullYear()}`;
     }
 
-    /** Edad / fecha de nacimiento y fecha de envío de un hilo (solo mensajes recibidos). */
+    /**
+     * Datos de un hilo (solo mensajes recibidos), leídos del asunto Y del cuerpo de los correos:
+     * edad / fecha de nacimiento, nombre del paciente, tipo de estudio, fecha de envío y si el texto menciona Ovalle.
+     */
     function datosDelCorreo(incoming, subject) {
         const conImg = incoming.find(mm => classifyAttachments([mm]).images.length) || incoming[0];
         const fechaEnvio = Number(conImg && conImg.internalDate) || 0;
-        let edad = '', fechaNac = '';
+        let edad = '', fechaNac = '', paciente = '', estudio = '', pacienteAsunto = '', mencionaOvalle = false;
         for (const mm of [...incoming].reverse()) {          // el más reciente manda (puede corregir al anterior)
-            const t = (subject || '') + '\n' + textoMensaje(mm);
+            const cuerpo = textoMensaje(mm);
+            const t = (subject || '') + '\n' + cuerpo;
             if (!edad) edad = extraerEdad(t);
             if (!fechaNac) fechaNac = extraerNacimiento(t, fechaEnvio);
-            if (edad) break;
+            if (!paciente) paciente = extraerPaciente(cuerpo);
+            if (!pacienteAsunto) pacienteAsunto = asuntosReenviados(cuerpo).map(guessPatient).find(Boolean) || '';
+            if (!estudio) estudio = extraerEstudio((hdr(mm, 'Subject') || subject || '') + '\n' + sinFirma(cuerpo));
+            if (/ovalle/i.test(cuerpo)) mencionaOvalle = true;
         }
-        return { edad, fechaNac: edad ? '' : fechaNac, fechaEnvio };
+        return { edad, fechaNac: edad ? '' : fechaNac, fechaEnvio, paciente: paciente || pacienteAsunto, estudio, mencionaOvalle };
     }
 
     /** ¿La orden es de Ovalle? (remitente/asunto, o la plantilla que se usó con ese remitente) */
     function esOvalle(o, usarPlantillaActual) {
         if (!o) return false;
-        if (o.ovalle) return true;
+        if (o.ovalle || o.mencionaOvalle) return true;
         if (/ovalle/i.test([o.fromName, o.fromEmail, o.subject].join(' '))) return true;
         if (!usarPlantillaActual) return false;
         const sel = document.getElementById('template-select');
@@ -304,6 +387,8 @@
                 const att = classifyAttachments(msgs);
                 const subject = hdr(lastIn, 'Subject') || '(sin asunto)';
                 const dc = datosDelCorreo(incoming, hdr(incoming[0], 'Subject') || subject);
+                const pacAsunto = guessPatient(subject);
+                const deOvalle = dc.mencionaOvalle || esOvalle({ fromName: nameOf(hdr(lastIn, 'From')), fromEmail: emailOf(hdr(lastIn, 'From')), subject });
                 out.push({
                     threadId: t.id,
                     subject,
@@ -312,7 +397,11 @@
                     fromName: nameOf(hdr(lastIn, 'From')),
                     date: Number(lastIn.internalDate) || Date.now(),
                     snippet: cleanSnippet(lastIn.snippet || ''),
-                    patient: guessPatient(subject),
+                    // Ovalle: el nombre escrito en el cuerpo ("Paciente: …") manda sobre el que se adivina del asunto
+                    patient: (deOvalle && dc.paciente) || pacAsunto || dc.paciente,
+                    pacienteCorreo: dc.paciente,
+                    estudio: dc.estudio,
+                    mencionaOvalle: dc.mencionaOvalle,
                     edad: dc.edad,
                     fechaNac: dc.fechaNac,
                     fechaEnvio: dc.fechaEnvio,
@@ -443,6 +532,7 @@
         active = o ? {
             threadId: o.threadId, subject: o.subject, from: o.from, fromEmail: o.fromEmail, fromName: o.fromName, patient: o.patient,
             edad: o.edad || '', fechaNac: o.fechaNac || '', fechaEnvio: o.fechaEnvio || 0, ovalle: !!o.ovalle,
+            estudio: o.estudio || '', pacienteCorreo: o.pacienteCorreo || '', mencionaOvalle: !!o.mencionaOvalle,
         } : null;
         if (active) safeSet(ACTIVE_KEY, JSON.stringify(active)); else safeDel(ACTIVE_KEY);
         renderChip();
@@ -484,13 +574,21 @@
     }
 
     /**
-     * Ovalle: escribe "Edad: …." (o "Fecha de nacimiento: …." si solo viene esa) y "Fecha: <envío del correo>."
-     * después de "Paciente: …." (o al inicio). forzar=true ignora lo ya dictado. Devuelve lo insertado ('' si nada).
+     * Ovalle: escribe "Paciente: …." (si no está), "Edad: …." (o "Fecha de nacimiento: …." si solo viene esa),
+     * "Fecha: <envío del correo>." y el tipo de estudio pedido en el correo, al inicio del dictado
+     * (después de "Paciente: …." si ya está). forzar=true ignora lo ya dictado. Devuelve lo insertado ('' si nada).
      */
     function insertarDatosCorreo(forzar) {
         const ta = document.getElementById('transcription');
         if (!active || !ta || !esOvalle(active, forzar)) return '';
-        const v = ta.value;
+        let v = ta.value;
+        const insertado = [];
+        // Nombre del paciente (del asunto o del cuerpo del correo) como primera línea
+        const pref = active.patient ? `Paciente: ${active.patient}.` : '';
+        if (pref && !v.toLowerCase().includes(active.patient.toLowerCase()) && (forzar || !/^\s*(paciente|sr\(a\)|sra?\.)/i.test(v))) {
+            v = pref + ' ' + v;
+            insertado.push(pref);
+        }
         const partes = [];
         const yaEdad = /\bedad\b|\b\d{1,3}\s*(años|año|meses)\b|nacimiento|\bnacid[oa]\b/i.test(v);
         if (active.edad) {
@@ -500,13 +598,19 @@
         }
         const fecha = active.fechaEnvio ? fechaLarga(active.fechaEnvio) : '';
         if (fecha && !v.includes(fecha) && (forzar || !/\bfecha\b(?!\s+de\s+nac)/i.test(v))) partes.push(`Fecha: ${fecha}.`);
-        if (!partes.length) return '';
-        const pref = active.patient ? `Paciente: ${active.patient}.` : '';
-        const idx = pref && v.includes(pref) ? v.indexOf(pref) + pref.length : 0;
-        const txt = partes.join(' ');
-        ta.value = v.slice(0, idx) + (idx ? ' ' : '') + txt + (idx ? '' : ' ') + v.slice(idx);
+        // Tipo de estudio pedido en el correo (solo si todavía no se dictó ningún estudio)
+        const yaEstudio = /tipo\s+de\s+estudio|panor[aá]mic|bite[\s-]?wing|periapical|cone[\s-]?beam|cbct|tomograf|tele\s*rr?adiograf|set\s+total|\batm\b|oclusal|carpal/i.test(v);
+        if (active.estudio && !v.includes(active.estudio) && (forzar || !yaEstudio)) partes.push(`${active.estudio}.`);
+        if (partes.length) {
+            const idx = pref && v.includes(pref) ? v.indexOf(pref) + pref.length : 0;
+            const txt = partes.join(' ');
+            v = v.slice(0, idx) + (idx ? ' ' : '') + txt + (idx ? '' : ' ') + v.slice(idx);
+            insertado.push(txt);
+        }
+        if (!insertado.length) return '';
+        ta.value = v;
         ta.dispatchEvent(new Event('input', { bubbles: true }));
-        return txt;
+        return insertado.join(' ');
     }
 
     /** Inserta cuando no se está dictando (para no pisar el texto que va llegando del motor de voz). */
@@ -574,9 +678,11 @@
         }
         if (window.GTXLotes && window.GTXLotes.activo) window.GTXLotes.salir();
         const usedTpl = applySenderTemplate(o.fromEmail);
-        setActive({ ...o, ovalle: esOvalle(o, usedTpl) });
+        const ov = esOvalle(o, usedTpl);
+        // Ovalle: el nombre escrito en el cuerpo del correo manda sobre el adivinado del asunto
+        setActive({ ...o, ovalle: ov, patient: (ov && o.pacienteCorreo) || o.patient });
         closeModal();
-        if (active.ovalle && (active.edad || active.fechaNac || active.fechaEnvio)) {
+        if (active.ovalle && (active.patient || active.edad || active.fechaNac || active.fechaEnvio || active.estudio)) {
             const tid = active.threadId;
             cuandoNoSeDicte(tid, () => {
                 const txt = insertarDatosCorreo(false);
@@ -751,7 +857,7 @@
             } else if (act.dataset.chip === 'board' && active && window.GTXWorkstation) {
                 window.GTXWorkstation.openBoard('order:' + active.threadId, (active.patient || active.subject) + ' — ' + active.fromName, () => bajarImagenes(active.threadId));
             } else if (act.dataset.chip === 'correo' && active) {
-                if (!insertarDatosCorreo(true)) toast('La edad y la fecha ya están en el dictado.', 'info', 3000);
+                if (!insertarDatosCorreo(true)) toast('Los datos del correo ya están en el dictado.', 'info', 3000);
             } else if (act.dataset.chip === 'etq' && active) {
                 if (!insertarEtiqueta(active.threadId, true)) toast('El Dr(a). y la fecha ya están en el dictado.', 'info', 3000);
             }
@@ -767,11 +873,11 @@
         chipEl.innerHTML = `
             <i data-lucide="mail-open"></i>
             <div class="chip-text">
-                <div class="chip-title">${esc(active.patient || active.subject)}${active.edad ? ' · ' + esc(active.edad) : ''}</div>
+                <div class="chip-title">${esc(active.patient || active.subject)}${active.edad ? ' · ' + esc(active.edad) : ''}${active.estudio ? ' · ' + esc(active.estudio) : ''}</div>
                 <div class="chip-sub">${esc(active.fromName)} · ${esc(active.subject)}</div>
             </div>
             ${active.patient ? '<button data-chip="name" title="Escribir el nombre del paciente al inicio del dictado">Insertar nombre</button>' : ''}
-            ${esOvalle(active, true) && (active.edad || active.fechaNac || active.fechaEnvio) ? `<button data-chip="correo" title="Escribir al inicio del dictado ${active.edad || active.fechaNac ? 'la edad y ' : ''}la fecha de envío del correo">Insertar ${active.edad || active.fechaNac ? 'edad y ' : ''}fecha</button>` : ''}
+            ${esOvalle(active, true) && (active.edad || active.fechaNac || active.fechaEnvio || active.estudio) ? `<button data-chip="correo" title="Escribir al inicio del dictado los datos del correo: ${esc([active.patient ? 'paciente' : '', active.edad || active.fechaNac ? 'edad' : '', active.fechaEnvio ? 'fecha de envío' : '', active.estudio ? 'estudio (' + active.estudio + ')' : ''].filter(Boolean).join(', '))}">Insertar datos del correo</button>` : ''}
             ${etiquetas[active.threadId] && (etiquetas[active.threadId].doctor || etiquetas[active.threadId].fecha) ? '<button data-chip="etq" title="Escribir al inicio del dictado el Dr(a). y la fecha leídos de la etiqueta de la orden">Insertar Dr(a). y fecha</button>' : ''}
             <button data-chip="board" title="Ver las imágenes de esta orden en el tablero"><i data-lucide="layout-panel-left"></i></button>
             <button data-chip="close" title="Cerrar esta orden (el botón Gmail volverá a buscar por nombre)"><i data-lucide="x"></i></button>`;
