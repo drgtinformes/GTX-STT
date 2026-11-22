@@ -67,7 +67,7 @@
     }
 
     function classifyAttachments(messages) {
-        const images = [], unsupported = [], others = [], skipped = [];
+        const images = [], unsupported = [], others = [], skipped = [], pdfs = [];
         const seen = new Set();
         for (const msg of messages) {
             if (myEmail && emailOf(hdr(msg, 'From')) === myEmail) continue; // adjuntos míos (informes) no
@@ -81,10 +81,13 @@
                 if (UNSUPPORTED_EXT.test(fname) || /tiff|dicom/i.test(p.mimeType || '')) unsupported.push({ msg, part: p });
                 else if (isImg && isInlineDecoration(p)) skipped.push({ msg, part: p });
                 else if (isImg) images.push({ msg, part: p });
-                else others.push({ msg, part: p });
+                else {
+                    others.push({ msg, part: p });
+                    if (/pdf/i.test(p.mimeType || '') || /\.pdf$/i.test(fname)) pdfs.push({ msg, part: p });
+                }
             }
         }
-        return { images, unsupported, others, skipped };
+        return { images, unsupported, others, skipped, pdfs };
     }
 
     const _decoder = document.createElement('textarea');
@@ -455,6 +458,7 @@
                     fechaNac: dc.fechaNac,
                     fechaEnvio: dc.fechaEnvio,
                     nImages: att.images.length,
+                    nPdfs: att.pdfs.length,
                     nUnsupported: att.unsupported.length,
                     attDetail: [
                         ...att.images.map(x => '✓ ' + (x.part.filename || 'imagen sin nombre') + ' (' + Math.round(((x.part.body && x.part.body.size) || 0) / 1024) + ' KB)'),
@@ -518,14 +522,16 @@
         const t = (await gapi.client.gmail.users.threads.get({ userId: 'me', id: threadId })).result;
         const att = classifyAttachments(t.messages || []);
         const files = [];
-        for (const { msg, part } of att.images) {
+        const pdfSet = new Set(att.pdfs);
+        for (const entry of [...att.images, ...att.pdfs]) {
+            const { msg, part } = entry;
             try {
                 const r = await gapi.client.gmail.users.messages.attachments.get({ userId: 'me', messageId: msg.id, id: part.body.attachmentId });
                 const b64 = r.result.data.replace(/-/g, '+').replace(/_/g, '/');
                 const bin = atob(b64);
                 const bytes = new Uint8Array(bin.length);
                 for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-                let type = part.mimeType && part.mimeType.startsWith('image/') ? part.mimeType : '';
+                let type = pdfSet.has(entry) ? 'application/pdf' : (part.mimeType && part.mimeType.startsWith('image/') ? part.mimeType : '');
                 if (!type) {
                     const ext = ((part.filename || '').split('.').pop() || '').toLowerCase();
                     type = { jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif', bmp: 'image/bmp', webp: 'image/webp', avif: 'image/avif' }[ext] || 'image/jpeg';
@@ -699,7 +705,7 @@
     /** Baja las imágenes de la orden y, en segundo plano, lee su etiqueta. */
     async function bajarImagenes(threadId) {
         const files = await downloadImages(threadId);
-        leerEtiquetaOrden(threadId, files);
+        leerEtiquetaOrden(threadId, files.filter(f => /^image\//i.test(f.type || '')));   // la etiqueta se lee solo de las fotos
         return files;
     }
 
@@ -968,7 +974,7 @@
                     <div class="order-snippet">${esc(o.snippet)}</div>
                 </div>
                 <div class="order-side">
-                    <span class="order-imgs" title="${esc(o.attDetail || 'Imágenes adjuntas')}">${o.nImages} img${o.nUnsupported ? ` <em title="Formato no compatible">+${o.nUnsupported}</em>` : ''}</span>
+                    <span class="order-imgs" title="${esc(o.attDetail || 'Imágenes adjuntas')}">${o.nImages} img${o.nPdfs ? ` · ${o.nPdfs} PDF` : ''}${o.nUnsupported ? ` <em title="Formato no compatible">+${o.nUnsupported}</em>` : ''}</span>
                     ${o.answered ? '<span class="order-done">Respondida</span>' : ''}
                     <button class="btn primary-btn" data-open="${esc(o.threadId)}">Abrir</button>
                 </div>
