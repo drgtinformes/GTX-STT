@@ -551,20 +551,22 @@
         }
 
         const imgs = p.archivos.filter(a => a.tipo === 'img');
+        const tablero = p.archivos.filter(a => a.tipo === 'img' || a.tipo === 'pdf');   // los PDF también van al tablero
+        const soloFotos = (fs) => fs && fs.filter(f => /^image\//i.test(f.type || ''));
         const rec = actual;
         // El token de Gmail dura 1 hora y solo se renovaba al abrir el lote: pasada la hora,
         // los pacientes siguientes quedaban sin imágenes. Se renueva aquí (sigue siendo parte
         // del clic, así el navegador no bloquea la ventana de Google si hay que iniciar sesión).
-        if (imgs.length) {
+        if (tablero.length) {
             try { await asegurarGmail(); }
             catch (e) { console.warn('Gmail:', e); toast('No se pudo iniciar sesión en Gmail para bajar las imágenes: ' + (e.message || e.error || e), 'error', 8000); }
         }
-        if (window.GTXWorkstation && imgs.length) {
+        if (window.GTXWorkstation && tablero.length) {
             let bajadas = null;
             try {
                 const n = await window.GTXWorkstation.openBoard('lote:' + actual.key + ':' + p.id, p.nombre + ' — ' + actual.asunto, () => {
-                    toast(`Bajando ${imgs.length} imagen(es) de ${p.nombre}…`, 'info', 2500);
-                    return bajarImagenes(imgs).then(f => (bajadas = f));
+                    toast(`Bajando ${tablero.length} archivo(s) de ${p.nombre}…`, 'info', 2500);
+                    return bajarImagenes(tablero).then(f => (bajadas = f));
                 });
                 if (n) toast(`${n} imagen(es) en el tablero`, 'ok', 2500);
             } catch (e) {
@@ -572,13 +574,13 @@
                 toast('No se pudieron bajar las imágenes: ' + (e.message || e), 'error', 7000);
             }
             // Etiqueta de la orden (Dr(a). y fecha): se lee aunque el tablero ya tuviera las imágenes guardadas
-            leerEtiquetaPaciente(rec, p, imgs, bajadas);
+            leerEtiquetaPaciente(rec, p, imgs, soloFotos(bajadas));
         } else if (imgs.length) {
             leerEtiquetaPaciente(rec, p, imgs, null);
         } else if (!imgs.length) {
             toast(`${p.nombre}: no hay imágenes en las partes recibidas` + (actual.faltan.length ? ' (puede venir en la parte que falta).' : '.'), 'warn', 7000);
         }
-        if (p.archivos.some(a => a.tipo === 'pdf')) toast('Este paciente tiene un PDF adjunto: ábrelo desde la lista del lote.', 'info', 6000);
+        if (!window.GTXWorkstation && p.archivos.some(a => a.tipo === 'pdf')) toast('Este paciente tiene un PDF adjunto: ábrelo desde la lista del lote.', 'info', 6000);
     }
 
     // =====================================================================
@@ -1355,7 +1357,7 @@
         actual.sinAsignar.splice(i, 1);
         p.archivos.push({ ...f, manual: true });
         // si el tablero de ese paciente ya existía, se agrega la imagen
-        if (f.tipo === 'img' && activo && activo.pid === p.id && window.GTXWorkstation && window.GTXWorkstation.boardId === 'lote:' + actual.key + ':' + p.id) {
+        if ((f.tipo === 'img' || f.tipo === 'pdf') && activo && activo.pid === p.id && window.GTXWorkstation && window.GTXWorkstation.boardId === 'lote:' + actual.key + ':' + p.id) {
             bajarImagenes([f]).then(fs => window.GTXWorkstation.addImages(fs)).catch(() => {});
         }
         await dbPut(actual);
@@ -1399,14 +1401,15 @@
         else if (a === 'sig') siguiente();
         else if (a === 'tablero' && p) {
             const imgs = p.archivos.filter(x => x.tipo === 'img');
+            const tablero = p.archivos.filter(x => x.tipo === 'img' || x.tipo === 'pdf');
             const rec = actual;
             if (!window.GTXWorkstation) return;
             (async () => {
                 let bajadas = null;
                 try {
-                    if (imgs.length) await asegurarGmail();   // renueva la sesión si venció (dentro del clic)
+                    if (tablero.length) await asegurarGmail();   // renueva la sesión si venció (dentro del clic)
                     const n = await window.GTXWorkstation.openBoard('lote:' + rec.key + ':' + p.id, p.nombre + ' — ' + rec.asunto,
-                        () => bajarImagenes(imgs).then(f => (bajadas = f)));
+                        () => bajarImagenes(tablero).then(f => (bajadas = f && f.filter(x => /^image\//i.test(x.type || '')))));
                     if (n) toast(`${n} imagen(es) en el tablero`, 'ok', 2500);
                 } catch (e) {
                     console.error(e);

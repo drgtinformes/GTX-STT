@@ -6,6 +6,7 @@
  * - Rotar 90°, espejar, invertir, brillo/contraste/nitidez por imagen o en grupo.
  * - Ordenar automático (panorámicas arriba, el resto en filas) y ajustar a pantalla.
  * - Arrastrar archivos, pegar con Ctrl+V o botón "Agregar".
+ * - PDF: cada página se convierte en una imagen del tablero (pdf.js, se carga solo cuando hace falta).
  * - Persistencia en IndexedDB (las imágenes no caben en localStorage).
  * - Funciona igual dentro de la app (pantalla dividida) o en ventana aparte
  *   (canvas.html), sincronizado por BroadcastChannel.
@@ -85,6 +86,57 @@
     const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
     const uid = () => 'i' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
     const isImageFile = (f) => f && (f.type ? f.type.startsWith('image/') : /\.(jpe?g|png|gif|bmp|webp|tiff?)$/i.test(f.name || ''));
+    const isPdfFile = (f) => !!f && (/pdf/i.test(f.type || '') || /\.pdf$/i.test(f.name || ''));
+
+    // ---------- PDF -> imágenes (pdf.js, carga diferida) ----------
+    const PDFJS_BASE = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/';
+    const PDF_MAX_PAGES = 40;     // tope de páginas por PDF
+    const PDF_MAX_SIDE = 3000;    // px del lado mayor de cada página al convertirla
+    let _pdfjsP = null;
+    function loadPdfJs() {
+        if (window.pdfjsLib) return Promise.resolve(window.pdfjsLib);
+        if (_pdfjsP) return _pdfjsP;
+        _pdfjsP = new Promise((resolve, reject) => {
+            const s = document.createElement('script');
+            s.src = PDFJS_BASE + 'pdf.min.js';
+            s.onload = () => {
+                if (!window.pdfjsLib) { _pdfjsP = null; return reject(new Error('el lector de PDF no se inicializó')); }
+                window.pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_BASE + 'pdf.worker.min.js';
+                resolve(window.pdfjsLib);
+            };
+            s.onerror = () => { _pdfjsP = null; reject(new Error('no se pudo cargar el lector de PDF (¿sin conexión?)')); };
+            document.head.appendChild(s);
+        });
+        return _pdfjsP;
+    }
+    /** Convierte cada página del PDF en un JPEG. @returns {{files: File[], total: number}} */
+    async function pdfToImageFiles(file) {
+        const pdfjs = await loadPdfJs();
+        const doc = await pdfjs.getDocument({ data: new Uint8Array(await file.arrayBuffer()) }).promise;
+        const total = doc.numPages;
+        const n = Math.min(total, PDF_MAX_PAGES);
+        const base = (file.name || 'documento.pdf').replace(/\.pdf$/i, '');
+        const files = [];
+        try {
+            for (let p = 1; p <= n; p++) {
+                const page = await doc.getPage(p);
+                const v1 = page.getViewport({ scale: 1 });
+                const vp = page.getViewport({ scale: Math.min(4, PDF_MAX_SIDE / Math.max(v1.width, v1.height)) });
+                const c = document.createElement('canvas');
+                c.width = Math.max(1, Math.round(vp.width));
+                c.height = Math.max(1, Math.round(vp.height));
+                const g = c.getContext('2d');
+                g.fillStyle = '#fff';
+                g.fillRect(0, 0, c.width, c.height);
+                await page.render({ canvasContext: g, viewport: vp }).promise;
+                const blob = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.92));
+                page.cleanup();
+                c.width = c.height = 0;
+                if (blob) files.push(new File([blob], n > 1 ? `${base} - pág ${p}.jpg` : `${base}.jpg`, { type: 'image/jpeg' }));
+            }
+        } finally { doc.destroy(); }
+        return { files, total };
+    }
 
     function imageSize(url) {
         return new Promise((resolve, reject) => {
@@ -405,7 +457,7 @@
                 </div>
                 <div class="cb-tpl-menu"></div>
                 <div class="cb-tpl-menu cb-ia-menu"></div>
-                <input type="file" accept="image/*" multiple hidden class="cb-file">
+                <input type="file" accept="image/*,application/pdf,.pdf" multiple hidden class="cb-file">
             `;
             this.container.appendChild(root);
             this.root = root;
@@ -656,7 +708,7 @@
             const cand = [];
             for (const f of files) {
                 if (/\.(tiff?|dcm|dicom)$/i.test(f.name || '') || /tiff|dicom/i.test(f.type || '')) skipped.push({ name: f.name, why: 'formato TIFF/DICOM no compatible con el navegador' });
-                else if (isImageFile(f) || IMG_NAME.test(f.name || '')) cand.push(f);
+                else if (isImageFile(f) || IMG_NAME.test(f.name || '') || isPdfFile(f)) cand.push(f);
                 else skipped.push({ name: f.name || 'archivo', why: 'no es una imagen' });
             }
             const added = cand.length ? await this.addFiles(cand, at) : [];
@@ -691,8 +743,9 @@
          * @param {{x:number,y:number}} [at] punto del mundo donde soltar
          */
         async addFiles(files, at) {
-            files = (files || []).filter(f => f && (isImageFile(f) || IMG_NAME.test(f.name || '') || (f instanceof Blob && !f.type)));
             this._lastFailed = [];
+            files = await this._expandPdfs((files || []).filter(Boolean));
+            files = files.filter(f => f && (isImageFile(f) || IMG_NAME.test(f.name || '') || (f instanceof Blob && !f.type)));
             if (!files.length) return [];
             const wasEmpty = this.items.length === 0;
             const r = this.vp.getBoundingClientRect();
@@ -730,6 +783,27 @@
             else { this._renderAll(); if (added.length) this.select(added[added.length - 1].id); }
             this._save();
             return added;
+        }
+
+        /** Reemplaza cada PDF por las imágenes de sus páginas (los que no se puedan leer quedan en _lastFailed). */
+        async _expandPdfs(files) {
+            if (!files.some(isPdfFile)) return files;
+            const out = [];
+            for (const f of files) {
+                if (!isPdfFile(f)) { out.push(f); continue; }
+                const name = f.name || 'PDF';
+                this._notice(`Abriendo ${name}…`, false, 4000);
+                try {
+                    const r = await pdfToImageFiles(f);
+                    if (!r.files.length) this._lastFailed.push(name);
+                    else if (r.total > r.files.length) this._notice(`${name}: se agregaron las primeras ${r.files.length} de ${r.total} páginas`, false, 8000);
+                    out.push(...r.files);
+                } catch (e) {
+                    console.error('Canvas: no se pudo leer el PDF', name, e);
+                    this._lastFailed.push(name);
+                }
+            }
+            return out;
         }
 
         // ----- plantillas (casillas) -----
