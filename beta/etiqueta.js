@@ -94,19 +94,13 @@ REGLAS:
     function extraerJSON(t) {
         const s = String(t || '');
         const i = s.indexOf('{'), j = s.lastIndexOf('}');
-        if (i < 0 || j <= i) throw new Error('respuesta sin JSON');
-        return JSON.parse(s.slice(i, j + 1));
+        if (i < 0 || j <= i) return null;
+        try { return JSON.parse(s.slice(i, j + 1)); } catch (e) { return null; }
     }
+    const esperar = (ms) => new Promise(r => setTimeout(r, ms));
 
-    async function consultar(imgs) {
-        const apiKey = (() => { try { return localStorage.getItem('anthropic_api_key'); } catch (e) { return null; } })();
-        if (!apiKey) throw new Error('falta la clave de Anthropic (⚙ Configuración)');
-        const content = [];
-        for (let k = 0; k < imgs.length; k++) {
-            content.push({ type: 'text', text: `Imagen ${k + 1}:` });
-            content.push({ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: await blobToB64(imgs[k]) } });
-        }
-        content.push({ type: 'text', text: 'Busca la etiqueta de la orden y devuelve el JSON.' });
+    /** Una llamada a la API. Devuelve { data } o lanza Error (con .reintentable si vale la pena repetir). */
+    async function llamar(apiKey, content, maxTokens) {
         const ctrl = new AbortController();
         const to = setTimeout(() => ctrl.abort(), 90000);
         let resp;
@@ -122,28 +116,64 @@ REGLAS:
                 },
                 body: JSON.stringify({
                     model: modelo(),
-                    max_tokens: 600,
+                    max_tokens: maxTokens,
                     system: PROMPT,
                     output_config: { format: { type: 'json_schema', schema: SCHEMA } },
                     messages: [{ role: 'user', content }],
                 }),
             });
         } catch (e) {
-            throw new Error(e.name === 'AbortError' ? 'la consulta tardó demasiado' : (e.message || 'sin conexión'));
+            const err = new Error(e.name === 'AbortError' ? 'la consulta tardó demasiado' : (e.message || 'sin conexión'));
+            err.reintentable = true;
+            throw err;
         } finally { clearTimeout(to); }
         if (!resp.ok) {
             let msg = 'HTTP ' + resp.status;
             try { const e = await resp.json(); ultima = { status: resp.status, error: e }; msg = (e.error && e.error.message) || msg; } catch (e) { /* noop */ }
+            const saturado = resp.status === 429 || resp.status >= 500 || /overloaded|rate/i.test(msg);
             if (/x-api-key|authentication|401/i.test(msg)) msg = 'clave de Anthropic inválida o revocada';
             else if (/credit|billing|balance/i.test(msg)) msg = 'sin saldo en la cuenta de Anthropic';
-            else if (/overloaded|529|rate|429/i.test(msg)) msg = 'Anthropic está saturado, intenta en un momento';
-            throw new Error(msg);
+            else if (saturado) msg = 'Anthropic está saturado, intenta en un momento';
+            const err = new Error(msg);
+            err.reintentable = saturado;
+            throw err;
         }
-        const data = await resp.json();
-        ultima = { stop_reason: data.stop_reason, content: data.content, usage: data.usage };
-        if (data.stop_reason === 'refusal') throw new Error('el modelo declinó leer las imágenes');
-        const text = (data.content || []).filter(b => b.type === 'text').map(b => b.text).join('');
-        try { return JSON.parse(text); } catch (e) { return extraerJSON(text); }
+        return resp.json();
+    }
+
+    /**
+     * Consulta un grupo de imágenes. Reintenta una vez si la respuesta llega cortada (max_tokens),
+     * vacía o sin JSON válido, o si Anthropic está saturado / hubo un corte de red.
+     */
+    async function consultar(imgs) {
+        const apiKey = (() => { try { return localStorage.getItem('anthropic_api_key'); } catch (e) { return null; } })();
+        if (!apiKey) throw new Error('falta la clave de Anthropic (⚙ Configuración)');
+        const content = [];
+        for (let k = 0; k < imgs.length; k++) {
+            content.push({ type: 'text', text: `Imagen ${k + 1}:` });
+            content.push({ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: await blobToB64(imgs[k]) } });
+        }
+        content.push({ type: 'text', text: 'Busca la etiqueta de la orden y devuelve el JSON.' });
+
+        const INTENTOS = [1024, 2048];   // max_tokens por intento
+        let ultimoError = null;
+        for (let a = 0; a < INTENTOS.length; a++) {
+            if (a > 0) await esperar(1500);
+            let data;
+            try { data = await llamar(apiKey, content, INTENTOS[a]); }
+            catch (e) { ultimoError = e; if (e.reintentable) continue; throw e; }
+            ultima = { stop_reason: data.stop_reason, content: data.content, usage: data.usage };
+            if (data.stop_reason === 'refusal') throw new Error('el modelo declinó leer las imágenes');
+            const text = (data.content || []).filter(b => b.type === 'text').map(b => b.text).join('');
+            let r = null;
+            try { r = JSON.parse(text); } catch (e) { r = extraerJSON(text); }
+            if (r && typeof r === 'object') return r;
+            console.warn('Etiqueta: respuesta sin JSON válido (intento ' + (a + 1) + ')', { stop_reason: data.stop_reason, text });
+            ultimoError = new Error(data.stop_reason === 'max_tokens'
+                ? 'la respuesta del modelo llegó cortada'
+                : (text.trim() ? 'la respuesta del modelo no trae JSON válido' : 'el modelo devolvió una respuesta vacía'));
+        }
+        throw ultimoError || new Error('no se pudo leer la orden');
     }
 
     /**
@@ -157,8 +187,14 @@ REGLAS:
             const b = await reducir(f);
             if (b) imgs.push(b);
         }
+        let fallo = null;
         for (let i = 0, q = 0; i < imgs.length && q < MAX_CONSULTAS; i += POR_CONSULTA, q++) {
-            const r = await consultar(imgs.slice(i, i + POR_CONSULTA));
+            let r;
+            try { r = await consultar(imgs.slice(i, i + POR_CONSULTA)); }
+            catch (e) {
+                if (/clave|saldo/.test(e.message || '')) throw e;   // no tiene sentido seguir con los demás grupos
+                fallo = e; continue;                                 // probar el siguiente grupo de imágenes
+            }
             if (!r || !r.encontrada) continue;
             const doctor = String(r.doctor || '').replace(/^\s*(dr\.?\s*\(a\)\.?|dra?\.?|doctora?)\s*:?\s*/i, '').replace(/\s+/g, ' ').trim();
             const fecha = formatearFecha(r.dia, r.mes, r.anio);
@@ -169,6 +205,9 @@ REGLAS:
                 confianza: Math.max(0, Math.min(1, Number(r.confianza) || 0)),
             };
         }
+        // Si algún grupo falló no se puede afirmar que no haya etiqueta: se informa el error
+        // (así la orden NO queda marcada como leída y se puede reintentar con "Insertar datos").
+        if (fallo) throw fallo;
         return null;
     }
 
