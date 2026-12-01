@@ -6,6 +6,8 @@
  *   activa (el botón Gmail responde directo a ESE hilo, sin buscar por nombre) y
  *   selecciona la plantilla que usaste la última vez con ese remitente.
  * - Al enviar, recuerda remitente → plantilla y saca la orden de pendientes.
+ * - Talca (SMED, contacto@smed.cl): la fecha del informe es la de hoy (día en que se confecciona);
+ *   de la etiqueta de la orden solo se toma el Dr(a)., nunca su fecha.
  * - Ovalle: al abrir la orden escribe en el dictado los datos que vienen en el correo (asunto Y cuerpo):
  *   nombre del paciente, edad (o fecha de nacimiento), tipo de estudio y, como fecha del informe,
  *   la fecha de envío del correo.
@@ -355,6 +357,18 @@
         return !!(opt && /ovalle/i.test(opt.textContent || ''));
     }
 
+    /**
+     * ¿La orden es de Talca (SMED, contacto@smed.cl)? En Talca la fecha del informe es la del día en que
+     * se confecciona (hoy), nunca la de la etiqueta de la orden. usarPlantillaActual=true también mira la plantilla elegida.
+     */
+    function esTalca(o, usarPlantillaActual) {
+        if (o && /@smed\.cl\b|\bsmed\b|talca/i.test([o.fromName, o.fromEmail, o.subject].join(' '))) return true;
+        if (!usarPlantillaActual) return false;
+        const sel = document.getElementById('template-select');
+        const opt = sel && sel.selectedOptions && sel.selectedOptions[0];
+        return !!(opt && /talca/i.test((opt.textContent || '') + ' ' + (opt.value || '')));
+    }
+
     /** Intenta sacar el nombre del paciente desde el asunto. */
     const titleCase = (t) => t.toLowerCase()
         .replace(/(^|[\s'´’-])(\p{L})/gu, (m, a, c) => a + c.toUpperCase())
@@ -617,8 +631,9 @@
         const v = ta.value;
         const partes = [];
         if (e.doctor && !v.includes(e.doctor) && (forzar || !/\b(dr\(a\)|dra?|doctora?)\b/i.test(v))) partes.push(`Dr(a). ${e.doctor}.`);
-        // En Ovalle la fecha del informe es la del envío del correo (no la de la etiqueta)
-        const fechaEtq = esOvalle(active) && active.fechaEnvio ? '' : e.fecha;
+        // En Ovalle la fecha del informe es la del envío del correo, y en Talca (SMED) la de hoy
+        // (main.js pone la fecha actual cuando no se dicta ninguna): en ambos casos NO se usa la de la etiqueta
+        const fechaEtq = (esOvalle(active) && active.fechaEnvio) || esTalca(active, true) ? '' : e.fecha;
         if (fechaEtq && !v.includes(fechaEtq) && (forzar || !/\bfecha\b(?!\s+de\s+nac)/i.test(v))) partes.push(`Fecha: ${fechaEtq}.`);
         if (!partes.length) return false;
         const pref = active && active.patient ? `Paciente: ${active.patient}. ` : '';
@@ -914,7 +929,7 @@
             } else if (act.dataset.chip === 'correo' && active) {
                 if (!insertarDatosCorreo(true)) toast('Los datos del correo ya están en el dictado.', 'info', 3000);
             } else if (act.dataset.chip === 'etq' && active) {
-                if (!insertarEtiqueta(active.threadId, true)) toast('El Dr(a). y la fecha ya están en el dictado.', 'info', 3000);
+                if (!insertarEtiqueta(active.threadId, true)) toast(esTalca(active, true) ? 'El Dr(a). ya está en el dictado (en Talca la fecha es la de hoy).' : 'El Dr(a). y la fecha ya están en el dictado.', 'info', 3000);
             }
         });
         renderChip();
