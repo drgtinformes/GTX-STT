@@ -14,17 +14,36 @@
 </head>
 <body>
     <div id="pane"></div>
-    <script src="canvas-board.js?v=9"></script>
+    <script src="canvas-board.js?v=10"></script>
     <script src="clasificador.js?v=3"></script>
+    <script src="etiqueta.js?v=2"></script>
     <script>
         (function () {
             const chan = new BroadcastChannel(window.GTX_CANVAS_CHANNEL);
             let docking = false;
+            // "Datos examen": la orden se lee aquí y los datos se escriben en el dictado de la ventana principal
+            const esperando = new Map();   // id -> { ack, resolve, reject }
+            function enviarDatos(datos) {
+                const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+                return new Promise((resolve, reject) => {
+                    const p = { ack: false, resolve, reject };
+                    esperando.set(id, p);
+                    chan.postMessage({ type: 'exam-data', id, datos });
+                    setTimeout(() => { if (!p.ack && esperando.delete(id)) reject(new Error('la ventana principal de GTX-STT no responde (¿está abierta?)')); }, 4000);
+                    setTimeout(() => { if (esperando.delete(id)) reject(new Error('la ventana principal no confirmó la inserción')); }, 6 * 60 * 1000);
+                });
+            }
             const board = new GTXCanvasBoard(document.getElementById('pane'), {
                 popoutLabel: 'Acoplar',
                 popoutIcon: 'panel-left',
                 popoutTitle: 'Volver a la pantalla dividida en la ventana principal',
                 onPopout: () => { docking = true; board.destroy(); chan.postMessage({ type: 'popup-dock' }); window.close(); },
+                onExamData: async (files) => {
+                    if (!window.GTXEtiqueta || !window.GTXEtiqueta.leerOrden) throw new Error('no está cargado el lector de órdenes');
+                    const datos = await window.GTXEtiqueta.leerOrden(files);
+                    if (!datos) return 'No se encontraron datos de examen en la imagen. Selecciona la imagen de la orden e intenta de nuevo.';
+                    return enviarDatos(datos);
+                },
             });
             let currentBoard = 'default';
             try { currentBoard = localStorage.getItem('gtx_ws_board') || 'default'; } catch (e) {}
@@ -34,6 +53,11 @@
             chan.onmessage = (ev) => {
                 const m = ev.data || {};
                 if (m.type === 'ping') chan.postMessage({ type: 'pong' });
+                else if (m.type === 'exam-data-ack') { const p = esperando.get(m.id); if (p) p.ack = true; }
+                else if (m.type === 'exam-data-done') {
+                    const p = esperando.get(m.id);
+                    if (p) { esperando.delete(m.id); if (m.error) p.reject(new Error(m.error)); else p.resolve(m.msg); }
+                }
                 else if (m.type === 'add' && m.files) { board.addFiles(m.files); window.focus(); }
                 else if (m.type === 'open-board') {
                     board.load(m.boardId, m.title).then(() => { if (m.files && m.files.length) board.addFiles(m.files); });

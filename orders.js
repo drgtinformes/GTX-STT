@@ -683,6 +683,114 @@
         return insertado.join(' ');
     }
 
+    // ---------- Datos del examen leídos de una orden pegada en el tablero (botón "Datos examen") ----------
+    /**
+     * Escribe al inicio del dictado (después de "Paciente: …." si ya está) los datos leídos de la orden:
+     * Paciente, Edad (o Fecha de nacimiento), Dr(a)., Fecha, Antecedentes, Motivo y estudio(s).
+     * No repite lo que ya está dictado. Fecha: Ovalle = envío del correo de la orden activa; Talca = hoy (no se escribe).
+     * @returns {{insertado:string[], omitido:string[]}}
+     */
+    function insertarDatosExamen(d) {
+        const ta = document.getElementById('transcription');
+        const out = { insertado: [], omitido: [] };
+        if (!d || !ta) return out;
+        let v = ta.value;
+        const norm = (t) => _sinTilde(t).replace(/\s+/g, ' ');
+        const yaEsta = (t) => !!t && norm(v).includes(norm(t));
+
+        // Nombre del paciente (primera línea)
+        const nombre = d.paciente ? titleCase(d.paciente) : '';
+        let pref = '';
+        if (nombre) {
+            if (yaEsta(nombre)) { /* ya dictado */ }
+            else if (/^\s*(paciente|sr\(a\)|sra?\.)/i.test(v)) out.omitido.push(`nombre "${nombre}" (el dictado ya tiene paciente)`);
+            else { pref = `Paciente: ${nombre}.`; v = pref + (v.trim() ? ' ' + v.replace(/^\s+/, '') : ''); out.insertado.push(pref); }
+        }
+        const partes = [];
+        // Edad (o fecha de nacimiento: main.js la convierte en edad a la fecha del informe)
+        const yaEdad = /\bedad\b|\b\d{1,3}\s*(años|año|meses)\b|nacimiento|\bnacid[oa]\b/i.test(v);
+        if (d.edad || d.fn) {
+            if (yaEdad) out.omitido.push('edad (ya dictada)');
+            else partes.push(d.edad ? `Edad: ${d.edad}.` : `Fecha de nacimiento: ${d.fn}.`);
+        }
+        // Dr(a).
+        if (d.doctor && !yaEsta(d.doctor)) {
+            if (/\b(dr\(a\)|dra?|doctora?)\b/i.test(v)) out.omitido.push(`Dr(a). ${d.doctor} (ya hay doctor en el dictado)`);
+            else partes.push(`Dr(a). ${d.doctor}.`);
+        }
+        // Fecha del informe
+        const yaFecha = /\bfecha\b(?!\s+de\s+nac)/i.test(v);
+        let fecha = d.fecha;
+        if (esTalca(active, true)) { if (fecha) out.omitido.push('fecha de la orden (en Talca va la de hoy)'); fecha = ''; }
+        else if (esOvalle(active || {}, true)) {
+            if (active && active.fechaEnvio) fecha = fechaLarga(active.fechaEnvio);
+            else { if (fecha) out.omitido.push('fecha de la orden (en Ovalle va la del envío del correo)'); fecha = ''; }
+        }
+        if (fecha && !yaEsta(fecha)) {
+            if (yaFecha) out.omitido.push('fecha (ya dictada)');
+            else partes.push(`Fecha: ${fecha}.`);
+        }
+        // Antecedentes y motivo (van a ANT. CLÍNICOS y QUE DESEA SABER)
+        if (d.antecedentes && !yaEsta(d.antecedentes)) {
+            if (/\bantecedentes?\b|ant\.\s*cl/i.test(v)) out.omitido.push('antecedentes (ya dictados)');
+            else partes.push(`Antecedentes: ${d.antecedentes}.`);
+        }
+        if (d.motivo && !yaEsta(d.motivo)) {
+            if (/\bmotivo\b|desea\s+saber/i.test(v)) out.omitido.push('motivo (ya dictado)');
+            else partes.push(`Motivo: ${d.motivo}.`);
+        }
+        // Estudio(s) solicitado(s)
+        const yaEstudio = /tipo\s+de\s+estudio|panor[aá]mic|bite[\s-]?wing|periapical|cone[\s-]?beam|cbct|tomograf|tele\s*rr?adiograf|set\s+total|\batm\b|oclusal|carpal/i.test(v);
+        if (d.estudio && !yaEsta(d.estudio)) {
+            if (yaEstudio) out.omitido.push(`estudio "${d.estudio}" (ya dictado)`);
+            else partes.push(`${d.estudio}.`);
+        }
+        if (partes.length) {
+            const txt = partes.join(' ');
+            const m = v.match(/^\s*(?:paciente\s*:?|sr\(a\)\.?|sra?\.)\s*[^.\n]*\.\s*/i);
+            const idx = m ? m[0].length : 0;
+            v = v.slice(0, idx) + (idx && !/\s$/.test(v.slice(0, idx)) ? ' ' : '') + txt + (v.slice(idx).trim() ? ' ' : '') + v.slice(idx);
+            out.insertado.push(txt);
+        }
+        if (out.insertado.length) {
+            ta.value = v;
+            ta.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        return out;
+    }
+
+    /** Espera a que no se esté dictando (para no pisar el texto que llega del motor de voz). Máx. ~5 min. */
+    function esperarSinDictado() {
+        const dictando = () => { try { return typeof isRecording !== 'undefined' && !!isRecording; } catch (e) { return false; } };
+        return new Promise((resolve) => {
+            let n = 0;
+            const tick = () => { if (!dictando() || ++n > 200) resolve(); else setTimeout(tick, 1500); };
+            tick();
+        });
+    }
+
+    /** Aplica datos ya leídos (p. ej. desde el tablero desacoplado). Devuelve el mensaje para el usuario. */
+    async function aplicarDatosExamen(d) {
+        if (!d) return 'No se encontraron datos de examen en la imagen. Selecciona la imagen de la orden e intenta de nuevo.';
+        const dictando = (() => { try { return typeof isRecording !== 'undefined' && !!isRecording; } catch (e) { return false; } })();
+        if (dictando) toast('Datos de la orden leídos: se agregarán al dictado cuando pauses/detengas la grabación.', 'info', 5000);
+        await esperarSinDictado();
+        const r = insertarDatosExamen(d);
+        const extra = d.run ? ` · RUN ${d.run}` : '';
+        let msg = r.insertado.length ? 'Agregado al dictado: ' + r.insertado.join(' ') : 'Los datos de la orden ya estaban en el dictado.';
+        if (r.omitido.length) msg += ' · No se agregó: ' + r.omitido.join('; ');
+        if (d.confianza && d.confianza < 0.6) msg += ' · ⚠ Lectura poco segura: revisa los datos.';
+        toast(msg + extra, r.insertado.length ? 'ok' : 'info', 9000);
+        return msg;
+    }
+
+    /** Lee la orden en las imágenes dadas (Claude con visión) y escribe los datos en el dictado. */
+    async function datosExamenDesdeImagenes(files) {
+        if (!window.GTXEtiqueta || !window.GTXEtiqueta.leerOrden) throw new Error('no está cargado el lector de órdenes (etiqueta.js)');
+        const d = await window.GTXEtiqueta.leerOrden(files);
+        return aplicarDatosExamen(d);
+    }
+
     /** Inserta cuando no se está dictando (para no pisar el texto que va llegando del motor de voz). */
     function cuandoNoSeDicte(threadId, fn) {
         let intentos = 0;
@@ -1087,6 +1195,9 @@
         clearActive: () => setActive(null),
         refresh,
         openOrder,
+        datosExamenDesdeImagenes,
+        aplicarDatosExamen,
+        _insertarDatosExamen: insertarDatosExamen,
         _guessPatient: guessPatient,
         _extraerEdad: extraerEdad,
         _extraerNacimiento: extraerNacimiento,

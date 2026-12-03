@@ -10,7 +10,12 @@
  * Modelo económico por defecto (leer texto impreso es fácil); se puede cambiar con
  *   localStorage.setItem('gtx_etiqueta_modelo', 'claude-sonnet-5-5')
  *
- * API: window.GTXEtiqueta = { leer(files), formatearFecha(dia, mes, anio), ultima }
+ * leerOrden(files): lee la ORDEN COMPLETA (no solo la etiqueta) pegada en el tablero y devuelve los datos
+ *   del examen: paciente, edad o fecha de nacimiento, Dr(a)., fecha, estudio(s), antecedentes y motivo.
+ *   Modelo por defecto Sonnet (las órdenes suelen venir escritas a mano); se cambia con
+ *   localStorage.setItem('gtx_orden_modelo', 'claude-opus-5-5')
+ *
+ * API: window.GTXEtiqueta = { leer(files), leerOrden(files), formatearFecha(dia, mes, anio), ultima }
  */
 (function () {
     'use strict';
@@ -100,7 +105,8 @@ REGLAS:
     const esperar = (ms) => new Promise(r => setTimeout(r, ms));
 
     /** Una llamada a la API. Devuelve { data } o lanza Error (con .reintentable si vale la pena repetir). */
-    async function llamar(apiKey, content, maxTokens) {
+    async function llamar(apiKey, content, maxTokens, cfg) {
+        cfg = cfg || { model: modelo(), system: PROMPT, schema: SCHEMA };
         const ctrl = new AbortController();
         const to = setTimeout(() => ctrl.abort(), 90000);
         let resp;
@@ -115,10 +121,10 @@ REGLAS:
                     'anthropic-dangerous-direct-browser-access': 'true',
                 },
                 body: JSON.stringify({
-                    model: modelo(),
+                    model: cfg.model,
                     max_tokens: maxTokens,
-                    system: PROMPT,
-                    output_config: { format: { type: 'json_schema', schema: SCHEMA } },
+                    system: cfg.system,
+                    output_config: { format: { type: 'json_schema', schema: cfg.schema } },
                     messages: [{ role: 'user', content }],
                 }),
             });
@@ -145,7 +151,7 @@ REGLAS:
      * Consulta un grupo de imágenes. Reintenta una vez si la respuesta llega cortada (max_tokens),
      * vacía o sin JSON válido, o si Anthropic está saturado / hubo un corte de red.
      */
-    async function consultar(imgs) {
+    async function consultar(imgs, cfg, pregunta) {
         const apiKey = (() => { try { return localStorage.getItem('anthropic_api_key'); } catch (e) { return null; } })();
         if (!apiKey) throw new Error('falta la clave de Anthropic (⚙ Configuración)');
         const content = [];
@@ -153,14 +159,14 @@ REGLAS:
             content.push({ type: 'text', text: `Imagen ${k + 1}:` });
             content.push({ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: await blobToB64(imgs[k]) } });
         }
-        content.push({ type: 'text', text: 'Busca la etiqueta de la orden y devuelve el JSON.' });
+        content.push({ type: 'text', text: pregunta || 'Busca la etiqueta de la orden y devuelve el JSON.' });
 
         const INTENTOS = [1024, 2048];   // max_tokens por intento
         let ultimoError = null;
         for (let a = 0; a < INTENTOS.length; a++) {
             if (a > 0) await esperar(1500);
             let data;
-            try { data = await llamar(apiKey, content, INTENTOS[a]); }
+            try { data = await llamar(apiKey, content, INTENTOS[a], cfg); }
             catch (e) { ultimoError = e; if (e.reintentable) continue; throw e; }
             ultima = { stop_reason: data.stop_reason, content: data.content, usage: data.usage };
             if (data.stop_reason === 'refusal') throw new Error('el modelo declinó leer las imágenes');
@@ -211,5 +217,99 @@ REGLAS:
         return null;
     }
 
-    window.GTXEtiqueta = { leer, formatearFecha, get ultima() { return ultima; } };
+    // ---------- Orden completa (botón "Datos examen" del tablero) ----------
+    const ORDEN_MODELO_DEFECTO = 'claude-sonnet-5-5';
+    const ORDEN_MODEL_KEY = 'gtx_orden_modelo';
+    const modeloOrden = () => {
+        try { const m = localStorage.getItem(ORDEN_MODEL_KEY); if (MODELOS_OK.includes(m)) return m; } catch (e) { /* noop */ }
+        return ORDEN_MODELO_DEFECTO;
+    };
+
+    const PROMPT_ORDEN = `Recibirás una o más imágenes de UNA orden de examen radiológico dental (formulario de solicitud, receta, pantallazo de un correo o de un sistema clínico, o una etiqueta/timbre adhesivo). Puede estar impresa o escrita a mano. Extrae los datos del examen solicitado.
+
+CAMPOS:
+- "paciente": nombre completo del paciente, con los nombres primero y luego los apellidos (si viene "APELLIDOS, NOMBRES", reordénalo). No corrijas ni completes la ortografía.
+- "edad": SOLO si la orden trae la edad escrita (p. ej. "34 años", "8 años 6 meses"). Si no aparece, "".
+- "fn_dia", "fn_mes", "fn_anio": fecha de NACIMIENTO del paciente si aparece (FN, F. nac., fecha de nacimiento). Año con 4 dígitos. Si no aparece, 0.
+- "doctor": nombre y apellido(s) del profesional que SOLICITA el examen, SIN "Dr.", "Dra." ni "Dr(a).". Si no se lee, "".
+- "dia", "mes", "anio": fecha de la orden / de emisión / del timbre (NO la fecha de nacimiento). Si no hay, 0.
+- "estudios": lista de los exámenes solicitados. Si el formulario tiene casillas, considera SOLO las marcadas. Usa estos nombres cuando correspondan:
+    "Radiografía Panorámica", "Radiografía Bite-Wing Bilateral", "Set Total" (periapicales de toda la boca),
+    "Radiografía Periapical de diente X.X" (dientes en notación FDI con punto, p. ej. 3.6; uno por pieza o "de dientes 1.1 y 2.1"),
+    "Telerradiografía Lateral de Cráneo", "Telerradiografía Frontal", "Radiografía Oclusal",
+    "Tomografía Computarizada Cone-Beam – Estudio para <diente X.X / Maxilar Superior / Maxilar Inferior / Bimaxilar / ATM>",
+    "Estudio de ATM". Si es otro examen, escríbelo como aparece.
+- "antecedentes": antecedentes clínicos / diagnóstico presuntivo / historia, tal como vienen (breve). Si no hay, "".
+- "motivo": lo que el profesional quiere saber / evaluar (motivo de la solicitud, "descartar…", "evaluar…"). Si no hay, "".
+- "run": RUN/RUT del paciente si aparece; si no, "".
+- "encontrada": true solo si las imágenes realmente corresponden a una orden o solicitud con datos del paciente o del examen.
+- "confianza": 0 a 1, sobre la lectura en general.
+
+REGLAS:
+- Transcribe lo que se lee. NO inventes datos. Si un campo no se lee con seguridad, déjalo vacío (o 0).
+- Ignora las radiografías propiamente tales: solo importa el texto de la orden.`;
+
+    const SCHEMA_ORDEN = {
+        type: 'object',
+        properties: {
+            encontrada: { type: 'boolean' },
+            paciente: { type: 'string' },
+            run: { type: 'string' },
+            edad: { type: 'string' },
+            fn_dia: { type: 'integer' }, fn_mes: { type: 'integer' }, fn_anio: { type: 'integer' },
+            doctor: { type: 'string' },
+            dia: { type: 'integer' }, mes: { type: 'integer' }, anio: { type: 'integer' },
+            estudios: { type: 'array', items: { type: 'string' } },
+            antecedentes: { type: 'string' },
+            motivo: { type: 'string' },
+            confianza: { type: 'number' },
+        },
+        required: ['encontrada', 'paciente', 'run', 'edad', 'fn_dia', 'fn_mes', 'fn_anio', 'doctor', 'dia', 'mes', 'anio', 'estudios', 'antecedentes', 'motivo', 'confianza'],
+        additionalProperties: false,
+    };
+
+    /** dd/mm/aaaa válido (fecha de nacimiento entre 1900 y hoy) o ''. */
+    function fechaNacimiento(dia, mes, anio) {
+        dia = Number(dia); mes = Number(mes); anio = Number(anio);
+        if (!(dia >= 1 && dia <= 31 && mes >= 1 && mes <= 12 && anio >= 1900)) return '';
+        const d = new Date(anio, mes - 1, dia);
+        if (d.getMonth() !== mes - 1 || d.getDate() !== dia || d > new Date()) return '';
+        return `${String(dia).padStart(2, '0')}/${String(mes).padStart(2, '0')}/${anio}`;
+    }
+
+    const limpio = (t) => String(t || '').replace(/\s+/g, ' ').trim().replace(/[.;,:]+$/, '').trim();
+
+    /**
+     * Lee la orden completa (máx. 8 imágenes, todas en una sola consulta).
+     * @param {Blob[]} files
+     * @returns {Promise<null | {paciente, run, edad, fn, doctor, fecha, estudio, antecedentes, motivo, confianza}>}
+     *          null si las imágenes no parecen una orden o no traen ningún dato útil.
+     */
+    async function leerOrden(files) {
+        const imgs = [];
+        for (const f of (files || []).slice(0, POR_CONSULTA)) {
+            const b = await reducir(f);
+            if (b) imgs.push(b);
+        }
+        if (!imgs.length) throw new Error('no se pudo abrir la imagen de la orden');
+        const r = await consultar(imgs, { model: modeloOrden(), system: PROMPT_ORDEN, schema: SCHEMA_ORDEN },
+            'Extrae los datos del examen de esta orden y devuelve el JSON.');
+        if (!r || !r.encontrada) return null;
+        const out = {
+            paciente: limpio(r.paciente),
+            run: limpio(r.run),
+            edad: /\d/.test(r.edad || '') ? limpio(r.edad) : '',
+            fn: fechaNacimiento(r.fn_dia, r.fn_mes, r.fn_anio),
+            doctor: limpio(String(r.doctor || '').replace(/^\s*(dr\.?\s*\(a\)\.?|dra?\.?|doctora?)\s*:?\s*/i, '')),
+            fecha: formatearFecha(r.dia, r.mes, r.anio),
+            estudio: [...new Set((Array.isArray(r.estudios) ? r.estudios : []).map(limpio).filter(Boolean))].join(' y '),
+            antecedentes: limpio(r.antecedentes),
+            motivo: limpio(r.motivo),
+            confianza: Math.max(0, Math.min(1, Number(r.confianza) || 0)),
+        };
+        if (!out.paciente && !out.doctor && !out.fecha && !out.estudio && !out.edad && !out.fn) return null;
+        return out;
+    }
+
+    window.GTXEtiqueta = { leer, leerOrden, formatearFecha, get ultima() { return ultima; } };
 })();

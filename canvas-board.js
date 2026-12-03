@@ -414,6 +414,7 @@
                     <button class="cb-btn" data-act="arrange" title="Ordenar automático (A)"><i data-lucide="layout-grid"></i><span>Ordenar</span></button>
                     <button class="cb-btn" data-act="tpl" title="Plantillas de disposición (casillas para ordenar las imágenes)"><i data-lucide="layout-template"></i><span class="cb-tpl-label">Plantilla</span></button>
                     <button class="cb-btn" data-act="ia" title="Clasificar las imágenes con IA (tipo, región y lado) y ubicarlas en la plantilla"><i data-lucide="scan-eye"></i><span class="cb-ia-label">Clasificar</span></button>
+                    ${o.onExamData ? `<button class="cb-btn" data-act="datos" title="Insertar datos del examen: lee la orden pegada en el tablero (la imagen seleccionada o, si no hay, la última agregada) y escribe en el dictado paciente, edad, Dr(a)., fecha, antecedentes, motivo y estudio"><i data-lucide="clipboard-list"></i><span>Datos examen</span></button>` : ''}
                     <button class="cb-btn" data-act="fit" title="Ajustar todo a pantalla (F)"><i data-lucide="maximize"></i><span>Ajustar</span></button>
                     <span class="cb-zoom" title="Zoom del tablero">100%</span>
                     <span class="cb-title" title=""></span>
@@ -549,6 +550,7 @@
                 else if (act === 'tpl') this._toggleTplMenu();
                 else if (act === 'ia') this._toggleIaMenu();
                 else if (act === 'fit') this.fit();
+                else if (act === 'datos') this.examData(b);
                 else if (act === 'clear') this.clear();
                 else if (act === 'help') this.helpEl.classList.toggle('show');
                 else if (act === 'popout' && this.opts.onPopout) this.opts.onPopout();
@@ -1522,6 +1524,36 @@
             this._noticeT = setTimeout(() => this._hideNotice(), ms);
         }
         _hideNotice() { clearTimeout(this._noticeT); this.noticeEl.classList.remove('show'); }
+
+        /**
+         * Botón "Datos examen": manda la(s) imagen(es) de la orden a opts.onExamData(files), que las lee
+         * y escribe los datos en el dictado. Usa las seleccionadas o, si no hay, la última agregada (lo recién pegado).
+         */
+        async examData(btn) {
+            if (!this.opts.onExamData || this._readingExam) return;
+            let list = this._selItems();
+            if (!list.length && this.items.length) list = [this.items[this.items.length - 1]];
+            if (!list.length) { this._notice('Pega primero la orden en el tablero (Ctrl+V) y vuelve a presionar "Datos examen".', false, 6000); return; }
+            const MAX = 8;
+            const extra = list.length > MAX ? ` (solo las primeras ${MAX} de ${list.length} seleccionadas)` : '';
+            list = list.slice().sort((a, b) => (a.y - b.y) || (a.x - b.x)).slice(0, MAX);
+            const files = [];
+            for (const it of list) { try { const f = await Store.getImage(it.key); if (f) files.push(f); } catch (e) { /* noop */ } }
+            if (!files.length) { this._notice('No se pudo abrir la imagen de la orden.', false, 6000); return; }
+            this._readingExam = true;
+            if (btn) btn.classList.add('busy');
+            this._notice(`Leyendo la orden${files.length > 1 ? ` (${files.length} imágenes)` : ''}${extra}…`, false, 120000);
+            try {
+                const msg = await this.opts.onExamData(files);
+                if (!this._destroyed) this._notice(msg || 'Datos de la orden agregados al dictado.', false, 10000);
+            } catch (e) {
+                console.warn('Datos del examen:', e);
+                if (!this._destroyed) this._notice('No se pudo leer la orden: ' + ((e && e.message) || e), false, 10000);
+            } finally {
+                this._readingExam = false;
+                if (btn) btn.classList.remove('busy');
+            }
+        }
 
         async clear(skipConfirm) {
             if (!this.items.length) return;

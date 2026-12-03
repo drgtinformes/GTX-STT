@@ -69,6 +69,10 @@
             onPopout: popOut,
             onClose: () => setMode('off'),
             closeTitle: 'Cerrar estación de trabajo',
+            onExamData: (files) => {
+                if (!window.GTXOrders || !window.GTXOrders.datosExamenDesdeImagenes) throw new Error('la bandeja de órdenes no está cargada');
+                return window.GTXOrders.datosExamenDesdeImagenes(files);
+            },
         });
         board.load(currentBoard());
         mode = 'docked';
@@ -144,6 +148,14 @@
             } else if (m.type === 'hotkey') {
                 if (m.key === 'F2' && typeof toggleRecording === 'function') toggleRecording();
                 if (m.key === 'F3' && typeof togglePauseRealtime === 'function') togglePauseRealtime();
+            } else if (m.type === 'exam-data') {
+                // Datos leídos de una orden en el tablero desacoplado: se escriben en el dictado de esta ventana
+                chan.postMessage({ type: 'exam-data-ack', id: m.id });
+                Promise.resolve(window.GTXOrders && window.GTXOrders.aplicarDatosExamen
+                    ? window.GTXOrders.aplicarDatosExamen(m.datos)
+                    : 'La ventana principal no tiene cargada la bandeja de órdenes.')
+                    .then(msg => chan.postMessage({ type: 'exam-data-done', id: m.id, msg }))
+                    .catch(e => chan.postMessage({ type: 'exam-data-done', id: m.id, error: (e && e.message) || String(e) }));
             } else if (m.type === 'popup-closed') {
                 popupAlive = false;
                 popup = null;
