@@ -27,6 +27,8 @@
     const MAX_LADO = 1500;       // px del lado mayor (el texto del timbre es pequeño)
     const MESES = ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre'];
     let ultima = null;
+    // "Dr. (a): X", "Dr(a).: X", "Dra. X", "(a): X" -> "X"
+    const LIMPIA_DR = /^\s*(?:dr\.?\s*\(a\)\.?|(?:dra?|doctora?)\b\.?|\(a\)\.?)\s*(?:\(a\)\.?)?\s*:?\s*/i;
 
     const modelo = () => {
         try { const m = localStorage.getItem(MODEL_KEY); if (MODELOS_OK.includes(m)) return m; } catch (e) { /* noop */ }
@@ -44,7 +46,8 @@
 REGLAS:
 - Ignora las radiografías propiamente tales. Solo importa el texto de la etiqueta.
 - Transcribe EXACTAMENTE lo que se lee. NO inventes, NO completes y NO corrijas nombres. Si un campo no se lee con seguridad, déjalo vacío (o 0 en los números).
-- "doctor": solo nombre y apellido(s) del profesional que solicita, SIN "Dr.", "Dra." ni "Dr(a).". Respeta tildes tal como se ven.
+- Algunas imágenes pueden ser AMPLIACIONES (recortes) de la página anterior: úsalas para leer el texto pequeño del timbre.
+- "doctor": lo que diga el campo Dr.(a). / Dr. (a): de la etiqueta, SIN "Dr.", "Dra." ni "Dr(a).". Transcríbelo TAL CUAL aunque sea corto, una sola palabra, abreviado o parezca incompleto (p. ej. "Radi", "J. Soto"). Déjalo vacío SOLO si el campo está en blanco o es ilegible. Respeta tildes tal como se ven. No lo reemplaces por un nombre escrito a mano en otra parte del formulario.
 - "dia", "mes" (1 a 12) y "anio" (4 dígitos): la fecha propia de la etiqueta (la última línea del timbre). NO uses la fecha de nacimiento (FN) ni fechas escritas a mano en otras partes del formulario.
 - "encontrada": true solo si realmente hay una etiqueta/timbre con datos de la orden en alguna imagen. "n": número de esa imagen (si no la hay, 0).
 - "confianza": 0 a 1 sobre la lectura del doctor y la fecha.`;
@@ -78,7 +81,7 @@ REGLAS:
 
     // ---------- PDF -> imágenes (pdf.js, carga diferida; la misma versión que usa el tablero) ----------
     const PDFJS_BASE = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/';
-    const PDF_PAGINAS = 3;       // la orden/etiqueta casi siempre está en las primeras páginas
+    const PDF_PAGINAS = 2;       // la orden/etiqueta casi siempre está en las primeras páginas (cada una va con 4 ampliaciones)
     const esPdf = (f) => !!f && (/pdf/i.test(f.type || '') || /\.pdf$/i.test(f.name || ''));
     let _pdfjsP = null;
     function cargarPdfJs() {
@@ -100,7 +103,24 @@ REGLAS:
         });
         return _pdfjsP;
     }
-    /** Primeras páginas del PDF como JPEG (lado mayor MAX_LADO). [] si no se puede leer. */
+    /** Canvas -> JPEG (blob). */
+    const canvasAJpeg = (c, q) => new Promise(r => c.toBlob(r, 'image/jpeg', q || 0.9));
+    /** Copia una región del canvas origen a un JPEG con lado mayor ≤ MAX_LADO. */
+    async function recorte(src, x, y, w, h) {
+        const k = Math.min(1, MAX_LADO / Math.max(w, h));
+        const c = document.createElement('canvas');
+        c.width = Math.max(1, Math.round(w * k)); c.height = Math.max(1, Math.round(h * k));
+        c.getContext('2d').drawImage(src, x, y, w, h, 0, 0, c.width, c.height);
+        const b = await canvasAJpeg(c, 0.9);
+        c.width = c.height = 0;
+        return b;
+    }
+    /**
+     * Primeras páginas del PDF como JPEG. Por cada página: la página completa y 4 ampliaciones (cuadrantes
+     * con traslape). La etiqueta suele ocupar un rincón pequeño de una hoja escaneada y, con la página
+     * entera reducida a MAX_LADO, el texto del timbre (p. ej. el Dr(a).) queda ilegible.
+     * [] si no se puede leer.
+     */
     async function pdfAImagenes(file) {
         const out = [];
         let doc;
@@ -111,16 +131,22 @@ REGLAS:
             for (let p = 1; p <= n; p++) {
                 const page = await doc.getPage(p);
                 const v1 = page.getViewport({ scale: 1 });
-                const vp = page.getViewport({ scale: Math.min(4, MAX_LADO / Math.max(v1.width, v1.height)) });
+                const vp = page.getViewport({ scale: Math.min(6, (2 * MAX_LADO) / Math.max(v1.width, v1.height)) });
                 const c = document.createElement('canvas');
                 c.width = Math.max(1, Math.round(vp.width)); c.height = Math.max(1, Math.round(vp.height));
                 const g = c.getContext('2d');
                 g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);
                 await page.render({ canvasContext: g, viewport: vp }).promise;
-                const blob = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.9));
                 page.cleanup();
+                const W = c.width, H = c.height;
+                const pagina = await recorte(c, 0, 0, W, H);
+                if (pagina) out.push(pagina);
+                const tw = Math.round(W * 0.56), th = Math.round(H * 0.56);
+                for (const [x, y] of [[0, 0], [W - tw, 0], [0, H - th], [W - tw, H - th]]) {
+                    const b = await recorte(c, x, y, tw, th);
+                    if (b) out.push(b);
+                }
                 c.width = c.height = 0;
-                if (blob) out.push(blob);
             }
         } catch (e) {
             console.warn('Etiqueta: no se pudo leer el PDF', file && file.name, e);
@@ -267,7 +293,16 @@ REGLAS:
                 fallo = e; continue;                                 // probar el siguiente grupo de imágenes
             }
             if (!r || !r.encontrada) continue;
-            const doctor = String(r.doctor || '').replace(/^\s*(dr\.?\s*\(a\)\.?|dra?\.?|doctora?)\s*:?\s*/i, '').replace(/\s+/g, ' ').trim();
+            let doctor = String(r.doctor || '').replace(LIMPIA_DR, '').replace(/\s+/g, ' ').trim();
+            // Etiqueta encontrada pero sin Dr(a).: se repite la lectura de ese grupo con Sonnet (lee mejor el texto chico)
+            if (!doctor && modelo() === 'claude-haiku-5-5') {
+                try {
+                    const r2 = await consultar(imgs.slice(i, i + POR_CONSULTA), { model: 'claude-sonnet-5-5', system: PROMPT, schema: SCHEMA },
+                        'Busca la etiqueta de la orden y devuelve el JSON. Fíjate especialmente en el campo Dr.(a). del timbre.');
+                    const d2 = r2 && r2.encontrada ? String(r2.doctor || '').replace(LIMPIA_DR, '').replace(/\s+/g, ' ').trim() : '';
+                    if (d2) { doctor = d2; if (!formatearFecha(r.dia, r.mes, r.anio)) { r.dia = r2.dia; r.mes = r2.mes; r.anio = r2.anio; } }
+                } catch (e) { console.warn('Etiqueta: reintento con Sonnet falló', e); }
+            }
             const fecha = formatearFecha(r.dia, r.mes, r.anio);
             if (!doctor && !fecha) continue;
             return {
@@ -296,7 +331,7 @@ CAMPOS:
 - "paciente": nombre completo del paciente, con los nombres primero y luego los apellidos (si viene "APELLIDOS, NOMBRES", reordénalo). No corrijas ni completes la ortografía.
 - "edad": SOLO si la orden trae la edad escrita (p. ej. "34 años", "8 años 6 meses"). Si no aparece, "".
 - "fn_dia", "fn_mes", "fn_anio": fecha de NACIMIENTO del paciente si aparece (FN, F. nac., fecha de nacimiento). Año con 4 dígitos. Si no aparece, 0.
-- "doctor": nombre y apellido(s) del profesional que SOLICITA el examen, SIN "Dr.", "Dra." ni "Dr(a).". Si no se lee, "".
+- "doctor": nombre del profesional que SOLICITA el examen, SIN "Dr.", "Dra." ni "Dr(a).". Si hay etiqueta/timbre con campo Dr.(a)., usa ese texto TAL CUAL aunque sea corto o abreviado. Si no se lee, "".
 - "dia", "mes", "anio": fecha de la orden / de emisión / del timbre (NO la fecha de nacimiento). Si no hay, 0.
 - "estudios": lista de los exámenes solicitados. Si el formulario tiene casillas, considera SOLO las marcadas. Usa estos nombres cuando correspondan:
     "Radiografía Panorámica", "Radiografía Bite-Wing Bilateral", "Set Total" (periapicales de toda la boca),
@@ -312,6 +347,7 @@ CAMPOS:
 
 REGLAS:
 - Transcribe lo que se lee. NO inventes datos. Si un campo no se lee con seguridad, déjalo vacío (o 0).
+- Algunas imágenes pueden ser AMPLIACIONES (recortes) de la página anterior: úsalas para leer el texto pequeño.
 - Ignora las radiografías propiamente tales: solo importa el texto de la orden.`;
 
     const SCHEMA_ORDEN = {
@@ -361,7 +397,7 @@ REGLAS:
             run: limpio(r.run),
             edad: /\d/.test(r.edad || '') ? limpio(r.edad) : '',
             fn: fechaNacimiento(r.fn_dia, r.fn_mes, r.fn_anio),
-            doctor: limpio(String(r.doctor || '').replace(/^\s*(dr\.?\s*\(a\)\.?|dra?\.?|doctora?)\s*:?\s*/i, '')),
+            doctor: limpio(String(r.doctor || '').replace(LIMPIA_DR, '')),
             fecha: formatearFecha(r.dia, r.mes, r.anio),
             estudio: [...new Set((Array.isArray(r.estudios) ? r.estudios : []).map(limpio).filter(Boolean))].join(' y '),
             antecedentes: limpio(r.antecedentes),

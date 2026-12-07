@@ -803,22 +803,26 @@
         tick();
     }
 
-    async function leerEtiquetaOrden(threadId, files) {
+    /** forzar=true vuelve a leer aunque ya haya etiqueta guardada (p. ej. porque quedó sin Dr(a).). */
+    async function leerEtiquetaOrden(threadId, files, forzar) {
         if (!window.GTXEtiqueta || !files || !files.length) return;
         if (leyendoEtq.has(threadId)) return;
         try {
-            if (!etiquetas[threadId]) {
-                if (sinEtiqueta.has(threadId)) return;
+            if (!etiquetas[threadId] || forzar) {
+                if (sinEtiqueta.has(threadId) && !forzar) return;
                 leyendoEtq.add(threadId);
+                const prev = etiquetas[threadId] || null;   // relectura: no perder lo que ya se había leído
                 const e = await window.GTXEtiqueta.leer(files);
-                if (!e) { sinEtiqueta.add(threadId); return; }
-                guardarEtiqueta(threadId, e);
+                if (!e && !prev) { sinEtiqueta.add(threadId); if (forzar) toast('No encontré etiqueta con Dr(a). y fecha en la orden.', 'info', 5000); return; }
+                guardarEtiqueta(threadId, { doctor: (e && e.doctor) || (prev && prev.doctor) || '', fecha: (e && e.fecha) || (prev && prev.fecha) || '' });
+                if (!etiquetas[threadId].doctor) toast('Leí la fecha de la orden, pero no el Dr(a). Puedes reintentar con "Insertar Dr(a). y fecha".', 'warn', 7000);
+                const g = etiquetas[threadId];
                 if (active && active.threadId === threadId) {
                     renderChip();
-                    toast(`Etiqueta leída: ${[e.doctor ? 'Dr(a). ' + e.doctor : '', e.fecha].filter(Boolean).join(' · ')}`, 'ok', 5000);
+                    toast(`Etiqueta leída: ${[g.doctor ? 'Dr(a). ' + g.doctor : '', g.fecha].filter(Boolean).join(' · ')}`, 'ok', 5000);
                 }
             }
-            if (active && active.threadId === threadId) insertarEtiqueta(threadId, false);
+            if (active && active.threadId === threadId) insertarEtiqueta(threadId, !!forzar);
         } catch (err) {
             console.warn('Etiqueta de la orden:', err);
             if (!/falta la clave/i.test(String(err && err.message))) toast('No se pudo leer la etiqueta de la orden: ' + (err.message || err), 'warn', 6000);
@@ -1038,7 +1042,14 @@
             } else if (act.dataset.chip === 'correo' && active) {
                 if (!insertarDatosCorreo(true)) toast('Los datos del correo ya están en el dictado.', 'info', 3000);
             } else if (act.dataset.chip === 'etq' && active) {
-                if (!insertarEtiqueta(active.threadId, true)) toast(esTalca(active, true) ? 'El Dr(a). ya está en el dictado (en Talca la fecha es la de hoy).' : 'El Dr(a). y la fecha ya están en el dictado.', 'info', 3000);
+                const etq = etiquetas[active.threadId];
+                if (etq && !etq.doctor) {   // quedó sin Dr(a).: volver a leer la orden (fotos y PDF)
+                    const tid = active.threadId;
+                    toast('Volviendo a leer la orden (Dr(a). y fecha)…', 'info', 3000);
+                    downloadImages(tid)
+                        .then(fs => leerEtiquetaOrden(tid, fs.filter(f => /^image\//i.test(f.type || '') || /pdf/i.test(f.type || '')), true))
+                        .catch(err => toast('No se pudo bajar la orden: ' + (err.message || err), 'warn', 6000));
+                } else if (!insertarEtiqueta(active.threadId, true)) toast(esTalca(active, true) ? 'El Dr(a). ya está en el dictado (en Talca la fecha es la de hoy).' : 'El Dr(a). y la fecha ya están en el dictado.', 'info', 3000);
             }
         });
         renderChip();

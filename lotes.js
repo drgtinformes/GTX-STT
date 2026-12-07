@@ -637,7 +637,8 @@
         opts = opts || {};
         const id = rec.key + ':' + p.id;
         if (leyendoEtq.has(id)) return leyendoEtq.get(id);
-        if (p.etiqueta) {
+        // Si ya hay etiqueta se usa; con opts.forzar se vuelve a leer cuando quedó sin Dr(a).
+        if (p.etiqueta && !(opts.forzar && !p.etiqueta.doctor)) {
             if (!opts.manual) insertarCuandoSePueda(rec, p);
             return Promise.resolve(p.etiqueta);
         }
@@ -653,7 +654,8 @@
                 if (!files || !files.length) files = await bajarImagenes(imgs);
                 if (!files.length) return null;   // no se pudo bajar nada: no marcar como leída
                 const e = await window.GTXEtiqueta.leer(files);
-                const etq = e ? { doctor: e.doctor || '', fecha: e.fecha || '' } : null;
+                const prev = p.etiqueta || null;   // relectura: no perder lo que ya se había leído
+                const etq = e || prev ? { doctor: (e && e.doctor) || (prev && prev.doctor) || '', fecha: (e && e.fecha) || (prev && prev.fecha) || '' } : null;
                 // Guardar en el registro vigente del lote (si se volvió a abrir, `actual` es otro objeto)
                 const target = (actual && actual.key === rec.key) ? actual : rec;
                 for (const x of new Set([p, pacienteVigente(rec.key, p)])) { x.etiquetaLeida = true; x.etiqueta = etq; }
@@ -661,6 +663,7 @@
                 if (!visible()) return etq;
                 renderChip();
                 if (!etq) { toast(`No encontré etiqueta con Dr(a). y fecha en las imágenes de ${p.nombre}.`, 'info', 5000); return null; }
+                if (!etq.doctor) toast(`Leí la fecha de la orden de ${p.nombre}, pero no el Dr(a). Puedes reintentar con "Insertar datos".`, 'warn', 7000);
                 toast(`Orden leída: ${[etq.doctor ? 'Dr(a). ' + etq.doctor : '', etq.fecha].filter(Boolean).join(' · ')}`, 'ok', 5000);
                 if (!opts.manual) insertarCuandoSePueda(rec, p);
                 return etq;
@@ -688,7 +691,7 @@
             ta.dispatchEvent(new Event('input', { bubbles: true }));
             agregado = true;
         }
-        if (p.etiqueta) {
+        if (p.etiqueta && p.etiqueta.doctor) {
             if (insertarEtiquetaLote(p, true)) agregado = true;
             if (!agregado) toast('Los datos del paciente y de la orden ya están en el texto.', 'info', 3500);
             return;
@@ -1420,7 +1423,8 @@
         } else if (a === 'datos' && p) {
             insertarDatos(p);
         } else if (a === 'etq' && p) {
-            if (!insertarEtiquetaLote(p, true)) toast('El Dr(a). y la fecha ya están en el texto.', 'info', 3000);
+            if (p.etiqueta && !p.etiqueta.doctor) insertarDatos(p);   // quedó sin Dr(a).: volver a leer la orden
+            else if (!insertarEtiquetaLote(p, true)) toast('El Dr(a). y la fecha ya están en el texto.', 'info', 3000);
         }
     }
 
