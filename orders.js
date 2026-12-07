@@ -828,7 +828,8 @@
     /** Baja las imágenes de la orden y, en segundo plano, lee su etiqueta. */
     async function bajarImagenes(threadId) {
         const files = await downloadImages(threadId);
-        leerEtiquetaOrden(threadId, files.filter(f => /^image\//i.test(f.type || '')));   // la etiqueta se lee solo de las fotos
+        // La etiqueta se lee de las fotos y de los PDF (órdenes escaneadas en PDF)
+        leerEtiquetaOrden(threadId, files.filter(f => /^image\//i.test(f.type || '') || /pdf/i.test(f.type || '')));
         return files;
     }
 

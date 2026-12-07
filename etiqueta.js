@@ -76,6 +76,75 @@ REGLAS:
         return `${dia} de ${MESES[mes - 1]} del ${anio}`;
     }
 
+    // ---------- PDF -> imágenes (pdf.js, carga diferida; la misma versión que usa el tablero) ----------
+    const PDFJS_BASE = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/';
+    const PDF_PAGINAS = 3;       // la orden/etiqueta casi siempre está en las primeras páginas
+    const esPdf = (f) => !!f && (/pdf/i.test(f.type || '') || /\.pdf$/i.test(f.name || ''));
+    let _pdfjsP = null;
+    function cargarPdfJs() {
+        if (window.pdfjsLib) {
+            if (!window.pdfjsLib.GlobalWorkerOptions.workerSrc) window.pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_BASE + 'pdf.worker.min.js';
+            return Promise.resolve(window.pdfjsLib);
+        }
+        if (_pdfjsP) return _pdfjsP;
+        _pdfjsP = new Promise((resolve, reject) => {
+            const s = document.createElement('script');
+            s.src = PDFJS_BASE + 'pdf.min.js';
+            s.onload = () => {
+                if (!window.pdfjsLib) { _pdfjsP = null; return reject(new Error('el lector de PDF no se inicializó')); }
+                window.pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_BASE + 'pdf.worker.min.js';
+                resolve(window.pdfjsLib);
+            };
+            s.onerror = () => { _pdfjsP = null; reject(new Error('no se pudo cargar el lector de PDF (¿sin conexión?)')); };
+            document.head.appendChild(s);
+        });
+        return _pdfjsP;
+    }
+    /** Primeras páginas del PDF como JPEG (lado mayor MAX_LADO). [] si no se puede leer. */
+    async function pdfAImagenes(file) {
+        const out = [];
+        let doc;
+        try {
+            const pdfjs = await cargarPdfJs();
+            doc = await pdfjs.getDocument({ data: new Uint8Array(await file.arrayBuffer()) }).promise;
+            const n = Math.min(doc.numPages, PDF_PAGINAS);
+            for (let p = 1; p <= n; p++) {
+                const page = await doc.getPage(p);
+                const v1 = page.getViewport({ scale: 1 });
+                const vp = page.getViewport({ scale: Math.min(4, MAX_LADO / Math.max(v1.width, v1.height)) });
+                const c = document.createElement('canvas');
+                c.width = Math.max(1, Math.round(vp.width)); c.height = Math.max(1, Math.round(vp.height));
+                const g = c.getContext('2d');
+                g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);
+                await page.render({ canvasContext: g, viewport: vp }).promise;
+                const blob = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.9));
+                page.cleanup();
+                c.width = c.height = 0;
+                if (blob) out.push(blob);
+            }
+        } catch (e) {
+            console.warn('Etiqueta: no se pudo leer el PDF', file && file.name, e);
+        } finally { if (doc) doc.destroy(); }
+        return out;
+    }
+    /**
+     * Prepara los archivos para la consulta: los PDF se convierten en imágenes de sus páginas y van
+     * PRIMERO (si la orden viene en PDF, ahí está la etiqueta); luego las fotos, reducidas.
+     */
+    async function prepararImagenes(files, max) {
+        const lista = (files || []).filter(Boolean);
+        const imgs = [];
+        for (const f of lista.filter(esPdf)) {
+            for (const b of await pdfAImagenes(f)) { if (imgs.length < max) imgs.push(b); }
+        }
+        for (const f of lista.filter(f => !esPdf(f))) {
+            if (imgs.length >= max) break;
+            const b = await reducir(f);
+            if (b) imgs.push(b);
+        }
+        return imgs;
+    }
+
     /** Reduce la imagen a JPEG (lado mayor MAX_LADO). null si el navegador no puede decodificarla. */
     async function reducir(file) {
         let bmp;
@@ -183,16 +252,12 @@ REGLAS:
     }
 
     /**
-     * @param {File[]} files imágenes de la orden
+     * @param {File[]} files imágenes y/o PDF de la orden (de cada PDF se leen sus primeras páginas)
      * @returns {Promise<null | {doctor:string, fecha:string, paciente:string, fn:string, rx:string, confianza:number}>}
      *          null si ninguna imagen trae etiqueta con doctor o fecha legibles.
      */
     async function leer(files) {
-        const imgs = [];
-        for (const f of (files || [])) {
-            const b = await reducir(f);
-            if (b) imgs.push(b);
-        }
+        const imgs = await prepararImagenes(files, POR_CONSULTA * MAX_CONSULTAS);
         let fallo = null;
         for (let i = 0, q = 0; i < imgs.length && q < MAX_CONSULTAS; i += POR_CONSULTA, q++) {
             let r;
@@ -286,11 +351,7 @@ REGLAS:
      *          null si las imágenes no parecen una orden o no traen ningún dato útil.
      */
     async function leerOrden(files) {
-        const imgs = [];
-        for (const f of (files || []).slice(0, POR_CONSULTA)) {
-            const b = await reducir(f);
-            if (b) imgs.push(b);
-        }
+        const imgs = await prepararImagenes(files, POR_CONSULTA);
         if (!imgs.length) throw new Error('no se pudo abrir la imagen de la orden');
         const r = await consultar(imgs, { model: modeloOrden(), system: PROMPT_ORDEN, schema: SCHEMA_ORDEN },
             'Extrae los datos del examen de esta orden y devuelve el JSON.');

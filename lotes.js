@@ -550,9 +550,9 @@
             toast('El cuadro de texto ya tiene contenido: usa "Insertar datos" si quieres agregar los del paciente.', 'warn', 6000);
         }
 
-        const imgs = p.archivos.filter(a => a.tipo === 'img');
+        const imgs = p.archivos.filter(a => a.tipo === 'img' || a.tipo === 'pdf');      // la etiqueta también se lee de los PDF
         const tablero = p.archivos.filter(a => a.tipo === 'img' || a.tipo === 'pdf');   // los PDF también van al tablero
-        const soloFotos = (fs) => fs && fs.filter(f => /^image\//i.test(f.type || ''));
+        const soloFotos = (fs) => fs && fs.filter(f => /^image\//i.test(f.type || '') || /pdf/i.test(f.type || ''));
         const rec = actual;
         // El token de Gmail dura 1 hora y solo se renovaba al abrir el lote: pasada la hora,
         // los pacientes siguientes quedaban sin imágenes. Se renueva aquí (sigue siendo parte
@@ -693,7 +693,7 @@
             if (!agregado) toast('Los datos del paciente y de la orden ya están en el texto.', 'info', 3500);
             return;
         }
-        const imgs = p.archivos.filter(x => x.tipo === 'img');
+        const imgs = p.archivos.filter(x => x.tipo === 'img' || x.tipo === 'pdf');
         if (!imgs.length || !window.GTXEtiqueta) {
             if (!agregado) toast(imgs.length ? 'Los datos del paciente ya están en el texto.' : `${p.nombre}: no hay imágenes de la orden para leer.`, 'info', 4000);
             return;
@@ -1400,7 +1400,7 @@
         } else if (a === 'lista') mostrarLista();
         else if (a === 'sig') siguiente();
         else if (a === 'tablero' && p) {
-            const imgs = p.archivos.filter(x => x.tipo === 'img');
+            const imgs = p.archivos.filter(x => x.tipo === 'img' || x.tipo === 'pdf');   // la etiqueta también se lee de los PDF
             const tablero = p.archivos.filter(x => x.tipo === 'img' || x.tipo === 'pdf');
             const rec = actual;
             if (!window.GTXWorkstation) return;
@@ -1409,7 +1409,7 @@
                 try {
                     if (tablero.length) await asegurarGmail();   // renueva la sesión si venció (dentro del clic)
                     const n = await window.GTXWorkstation.openBoard('lote:' + rec.key + ':' + p.id, p.nombre + ' — ' + rec.asunto,
-                        () => bajarImagenes(tablero).then(f => (bajadas = f && f.filter(x => /^image\//i.test(x.type || '')))));
+                        () => bajarImagenes(tablero).then(f => { bajadas = f; return f; }));
                     if (n) toast(`${n} imagen(es) en el tablero`, 'ok', 2500);
                 } catch (e) {
                     console.error(e);
