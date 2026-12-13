@@ -48,6 +48,7 @@
                         <option value="deepgram">🎯 Motor: Deepgram Nova-3 (Español · Keyterms)</option>
                         <option value="soniox">🌐 Motor: Soniox v6 (Español · Contexto)</option>
                         <option value="speechmatics">🩺 Motor: Speechmatics Medical (Español)</option>
+                        <option value="elevenlabs">🔊 Motor: ElevenLabs Scribe v3 Live (Español · Keyterms)</option>
                         <option value="speechmatics-oak">🌳 Motor: Speechmatics Oak-1 (Médico · sin diccionario)</option>
                         <option value="assemblyai">🏥 Motor: AssemblyAI Universal-3.6 Pro (Modo médico)</option>
                         <option value="gemini-live">💎 Motor: Gemini 3.5 Transcribe Live (Español latino)</option>
@@ -203,6 +204,12 @@
                         <p class="small-text" style="color: #34d399;">Emite keys temporales sin exponer tu API key (Speechmatics no permite la key directa en el navegador). Despliega <code>speechmatics-token-worker.js</code> en Cloudflare.</p>
                         <p class="small-text"><a href="https://portal.speechmatics.com/" target="_blank" style="color: #34d399;">Crea tu cuenta y API key de Speechmatics aquí</a>.</p>
                         <p class="small-text" style="color: #34d399;">El mismo proxy sirve para "Speechmatics Medical" y "Speechmatics Oak-1".</p>
+                    </div>
+                    <div class="input-group" style="margin-bottom: 15px;">
+                        <label for="elevenlabs-proxy-input">URL del proxy ElevenLabs (obligatorio · Cloudflare Worker):</label>
+                        <input type="text" id="elevenlabs-proxy-input" placeholder="https://elevenlabs-token.tuusuario.workers.dev">
+                        <p class="small-text" style="color: #f472b6;">Emite tokens de un solo uso sin exponer tu API key. Despliega <code>elevenlabs-token-worker.js</code> en Cloudflare (secret <code>ELEVENLABS_API_KEY</code>).</p>
+                        <p class="small-text"><a href="https://elevenlabs.io/app/settings/api-keys" target="_blank" style="color: #f472b6;">Crea tu API key de ElevenLabs aquí</a> (permiso "Speech to Text").</p>
                     </div>
                     <div class="input-group" style="margin-bottom: 15px;">
                         <label for="assemblyai-proxy-input">URL del proxy AssemblyAI (obligatorio · Cloudflare Worker):</label>
@@ -503,7 +510,7 @@
     <script src="prompt.js?v=10"></script>
     <script src="gmail-integration.js?v=1.4"></script>
     <script src="negrita.js?v=1"></script>
-    <script src="main.js?v=43"></script>
+    <script src="main.js?v=45"></script>
     <script src="canvas-board.js?v=10"></script>
     <script src="clasificador.js?v=3"></script>
     <script src="workstation.js?v=4"></script>
