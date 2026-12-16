@@ -13,6 +13,7 @@ Aplicación web para **dictado de informes radiológicos odontológicos/maxilofa
   - *Deepgram Nova-3* — español general + keyterms (proxy: `deepgram-token-worker.js`).
   - *Soniox v6* — `stt-rt-v6` (vuelve a `stt-rt-v5` si la cuenta rechaza v6) con contexto de dominio (proxy: `soniox-token-worker.js`).
   - *Speechmatics Medical* — modelo médico en español (`domain: medical`) en tiempo real (proxy obligatorio: `speechmatics-token-worker.js`).
+- **Comando de voz «detener y procesar»**: dicho al final del dictado, detiene la grabación, borra la frase y lanza *Procesar con IA*. Funciona con todos los motores en vivo; con GPT-Transcribe hay que presionar F2 y luego procesa solo.
 - **Comparador de motores de dictado** en `eval/comparar_stt.py` (tus audios reales vs. tu texto correcto).
 - **Procesamiento con IA** (Gemini / Claude) que reestructura el dictado según el formato radiológico definido en `prompt.js`.
 - **Diccionario médico personalizado** con auto-aprendizaje a partir de tus correcciones.

@@ -854,6 +854,7 @@ async function startWhisperRecording() {
                     lastSystemText = finalTranscript;
                     localStorage.setItem(AUTOSAVE_KEY, finalTranscript);
                     transcriptionArea.scrollTop = transcriptionArea.scrollHeight;
+                    revisarComandoVoz();
                 }
             } catch (error) {
                 console.error("Error en GPT-Transcribe:", error);
@@ -1076,6 +1077,7 @@ async function startRealtimeWhisperRecording() {
                     currentRealtimeDraft += event.delta;
                     transcriptionArea.value = finalTranscript + (finalTranscript.length > 0 && !finalTranscript.endsWith(' ') && !finalTranscript.endsWith('\n') ? " " : "") + currentRealtimeDraft;
                     transcriptionArea.scrollTop = transcriptionArea.scrollHeight;
+                    revisarComandoVoz();
                 }
             } else if (event.type === "conversation.item.input_audio_transcription.completed") {
                 if (event.transcript) {
@@ -1093,6 +1095,7 @@ async function startRealtimeWhisperRecording() {
                     lastSystemText = finalTranscript;
                     localStorage.setItem(AUTOSAVE_KEY, finalTranscript);
                     transcriptionArea.scrollTop = transcriptionArea.scrollHeight;
+                    revisarComandoVoz();
                 }
             } else if (event.type === "error") {
                 console.error("Error Realtime API:", event.error);
@@ -1345,6 +1348,7 @@ async function startDeepgramRecording() {
 
         // Auth en navegador: subprotocolo ['token', <token>] (no se pueden mandar headers).
         deepgramWs = new WebSocket(url, ['token', token]);
+        const wsSesion = deepgramWs;
 
         deepgramWs.onopen = () => {
             isRecording = true;
@@ -1388,6 +1392,7 @@ async function startDeepgramRecording() {
                     + (finalTranscript.length > 0 && !finalTranscript.endsWith(' ') && !finalTranscript.endsWith('\n') ? ' ' : '')
                     + text;
                 transcriptionArea.scrollTop = transcriptionArea.scrollHeight;
+                revisarComandoVoz();
                 return;
             }
 
@@ -1405,10 +1410,14 @@ async function startDeepgramRecording() {
                 lastSystemText = finalTranscript;
                 localStorage.setItem(AUTOSAVE_KEY, finalTranscript);
                 transcriptionArea.scrollTop = transcriptionArea.scrollHeight;
+                revisarComandoVoz();
             }
         };
 
+        // Solo el socket vigente puede detener la sesión: el cierre tardío de un dictado
+        // anterior no debe cortar el que recién empezó.
         deepgramWs.onerror = (err) => {
+            if (wsSesion !== deepgramWs) return;
             console.error('Deepgram WebSocket error:', err);
             if (isRecording) {
                 alert('Error de conexión con Deepgram. Revisa el proxy/clave y tu saldo.');
@@ -1418,6 +1427,7 @@ async function startDeepgramRecording() {
 
         deepgramWs.onclose = (ev) => {
             console.log('Deepgram WebSocket cerrado.', ev.code, ev.reason || '');
+            if (wsSesion !== deepgramWs) return;
             if (isRecording) stopDeepgramRecording(true);
         };
 
@@ -1446,13 +1456,88 @@ function stopDeepgramRecording(immediate = false) {
         if (!immediate) {
             // CloseStream: Deepgram vacía el buffer y manda el último final antes de cerrar.
             try { deepgramWs.send(JSON.stringify({ type: 'CloseStream' })); } catch (_) {}
-            setTimeout(() => { if (deepgramWs) deepgramWs.close(); statusText.innerText = 'Listo'; }, 1200);
+            // Se cierra ESTE socket, no el vigente: si ya empezaste otro dictado, no se toca.
+            const wsCerrar = deepgramWs;
+            setTimeout(() => { wsCerrar.close(); if (!isRecording) statusText.innerText = 'Listo'; }, 1200);
         } else {
             deepgramWs.close(); statusText.innerText = 'Listo';
         }
     } else {
         statusText.innerText = 'Listo';
     }
+}
+
+// =========================================================================
+// === COMANDO DE VOZ "DETENER Y PROCESAR" (dic-2026) ======================
+// =========================================================================
+// Al terminar el dictado con esa frase: se detiene la grabación, se espera el texto final
+// del motor, se borra el comando del cuadro y se lanza "Procesar con IA".
+// Solo cuenta si la frase queda AL FINAL del texto y nada la sigue durante la espera.
+// Con GPT-Transcribe (no es en vivo) el texto llega recién al presionar F2: ahí solo procesa.
+const COMANDO_VOZ_RE = /(^|[\s.,;:])(?:detener|det[eé]n|detenga|detente)(?:\s+(?:el\s+)?dictado)?[\s.,;]+(?:y|e|i)[\s,]+proces(?:ar|a|e)[\s.,;!…]*$/i;
+// Versión tolerante: solo para borrar el comando ya reconocido si el texto final lo escribió distinto.
+const COMANDO_VOZ_LIMPIEZA_RE = /(^|[\s.,;:])det[eé]n\S*[^\n]{0,15}?\sproces\S*[\s.,;!…]*$/i;
+const COMANDO_VOZ_ESPERA_MS = 400;
+const comandoVoz = { timer: null, activo: false };
+
+function _quitarComandoVoz(s) {
+    const t = String(s || '');
+    const re = COMANDO_VOZ_RE.test(t) ? COMANDO_VOZ_RE : COMANDO_VOZ_LIMPIEZA_RE;
+    return re.test(t) ? t.replace(re, '$1').replace(/[\s,;:]+$/, '') : t;
+}
+
+// Borra el comando del cuadro y de las copias internas. lastSystemText se limpia por separado
+// para que el aprendizaje de correcciones no tome el borrado como una edición del usuario.
+function _limpiarComandoVozDelCuadro() {
+    const antes = transcriptionArea.value;
+    const limpio = _quitarComandoVoz(antes);
+    if (limpio === antes) return false;
+    transcriptionArea.value = limpio;
+    finalTranscript = limpio;
+    lastDictatedText = limpio;
+    lastSystemText = _quitarComandoVoz(lastSystemText);
+    localStorage.setItem(AUTOSAVE_KEY, limpio);
+    return true;
+}
+
+// La llama cada motor después de escribir en el cuadro.
+function revisarComandoVoz() {
+    if (comandoVoz.activo) return;
+    if (!COMANDO_VOZ_RE.test(transcriptionArea.value)) {
+        if (comandoVoz.timer) { clearTimeout(comandoVoz.timer); comandoVoz.timer = null; }
+        return;
+    }
+    if (comandoVoz.timer) return;
+    comandoVoz.timer = setTimeout(() => {
+        comandoVoz.timer = null;
+        if (COMANDO_VOZ_RE.test(transcriptionArea.value)) ejecutarComandoVoz();
+    }, COMANDO_VOZ_ESPERA_MS);
+}
+
+function ejecutarComandoVoz() {
+    comandoVoz.activo = true;
+    if (isRecording) toggleRecording();
+    const inicio = Date.now();
+    const reloj = setInterval(() => {
+        // Se volvió a dictar antes de terminar: se borra la frase y no se procesa.
+        if (isRecording) {
+            clearInterval(reloj);
+            _limpiarComandoVozDelCuadro();
+            if (vivo.pintado === null) vivoIniciar(transcriptionArea.value); // la sesión nueva partió con la frase en su base
+            comandoVoz.activo = false;
+            return;
+        }
+        // 'Listo' = el motor ya entregó su último texto y cerró (máx. ~5 s según el motor).
+        if (statusText.innerText.trim() !== 'Listo' && Date.now() - inicio < 8000) return;
+        clearInterval(reloj);
+        comandoVoz.activo = false;
+        if (!_limpiarComandoVozDelCuadro()) {
+            statusText.innerText = 'Dictado detenido: revisa el final del texto y procesa';
+            return;
+        }
+        if (!transcriptionArea.value.trim() || aiProcessBtn.disabled) return;
+        aiProcessBtn.click();
+    }, 150);
 }
 
 // =========================================================================
@@ -1541,6 +1626,7 @@ function vivoPintar(acumFinal, interimTxt) {
     lastSystemText = _vivoUnir(vivo.sysBase, committed);
     vivo.sysAsignado = lastSystemText;
     localStorage.setItem(AUTOSAVE_KEY, finalTranscript);
+    revisarComandoVoz();
     return acum;
 }
 
@@ -1739,7 +1825,9 @@ function stopSonioxRecording(immediate = false) {
         if (!immediate) {
             // Frame vacío = fin de stream; Soniox envía 'finished' y cierra.
             try { sonioxWs.send(new ArrayBuffer(0)); } catch (_) {}
-            setTimeout(() => { if (sonioxWs) sonioxWs.close(); statusText.innerText = 'Listo'; }, 1200);
+            // Se cierra ESTE socket, no el vigente: si ya empezaste otro dictado, no se toca.
+            const wsCerrar = sonioxWs;
+            setTimeout(() => { wsCerrar.close(); if (!isRecording) statusText.innerText = 'Listo'; }, 1200);
         } else {
             sonioxWs.close(); statusText.innerText = 'Listo';
         }
@@ -5385,6 +5473,7 @@ recognition.onresult = (event) => {
         finalTranscript += textToAppend + ' ';
         transcriptionArea.value = finalTranscript;
         lastSystemText = finalTranscript;
+        revisarComandoVoz();
     }
 
     transcriptionArea.scrollTop = transcriptionArea.scrollHeight;
